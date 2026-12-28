@@ -45,22 +45,35 @@ internal static class LocalReport
         return JsonSerializer.SerializeToUtf8Bytes(report, new JsonSerializerOptions { WriteIndented = true });
     }
 
+    internal static string WriteReport(string folder, byte[] bytes)
+    {
+        if (bytes.Length > 65536) throw new InvalidDataException();
+        Directory.CreateDirectory(folder);
+        var target = Enumerable.Range(1, 5).Select(i => Path.Combine(folder, $"pilot-diagnostics-{i}.json"))
+            .MinBy(File.GetLastWriteTimeUtc)!;
+        string temporary = Path.Combine(folder, Path.GetRandomFileName());
+        try
+        {
+            File.WriteAllBytes(temporary, bytes);
+            File.Move(temporary, target, true);
+            return Path.GetFileName(target);
+        }
+        finally
+        {
+            if (File.Exists(temporary)) File.Delete(temporary);
+        }
+    }
+
     internal static void Save()
     {
         if (PilotState.PreviewMode) { PilotState.Notify("预览模式 · 仅演示导出内容"); return; }
         try
         {
             string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RogxPowerDaemon", "Reports");
-            Directory.CreateDirectory(folder);
-            var bytes = Create();
-            if (bytes.Length > 65536) throw new InvalidDataException();
-            var target = Enumerable.Range(1, 5).Select(i => Path.Combine(folder, $"pilot-diagnostics-{i}.json"))
-                .MinBy(File.GetLastWriteTimeUtc)!;
-            File.WriteAllBytes(target + ".tmp", bytes);
-            File.Move(target + ".tmp", target, true);
-            PilotState.Notify("已保存在本机 · " + Path.GetFileName(target));
+            string file = WriteReport(folder, Create());
+            PilotState.Notify("已保存在本机 · " + file);
         }
         catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException)
-        { PilotState.Notify("无法保存诊断，请检查本地存储空间和目录权限", true); }
+        { PilotState.Notify("无法保存诊断，请检查文件占用、存储空间和目录权限", true); }
     }
 }

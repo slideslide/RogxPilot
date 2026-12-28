@@ -23,7 +23,15 @@ internal static class PilotClient
         await pipe.ConnectAsync(deadline.Token);
         await pipe.WriteAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(request) + "\n"), deadline.Token);
         using var input = new StreamReader(pipe);
-        return JsonNode.Parse(await input.ReadLineAsync().WaitAsync(deadline.Token) ?? "{}") as JsonObject ?? new();
+        return ParseReply(await input.ReadLineAsync().WaitAsync(deadline.Token));
+    }
+
+    internal static JsonObject ParseReply(string? line)
+    {
+        if (line == null) throw new EndOfStreamException();
+        if (JsonNode.Parse(line) is not JsonObject reply || reply["Ok"] is not JsonValue ok || !ok.TryGetValue<bool>(out _))
+            throw new JsonException("缺少有效的设置回执");
+        return reply;
     }
 
     internal static SettingResult? CheckReceipt(JsonObject state, Guid instance, Guid request, long expected)
@@ -94,7 +102,7 @@ internal static class PilotClient
             {
                 answer = await Exchange(new { Protocol, InstanceId = instance, RequestId = request, ExpectedRevision = expected, Patch = patch });
             }
-            catch (Exception e) when (e is IOException or OperationCanceledException)
+            catch (Exception e) when (e is IOException or OperationCanceledException or JsonException)
             {
                 // A lost reply is not permission to repeat an action. Query the same request once.
                 answer = await Exchange(new { Protocol, InstanceId = instance, RequestId = request });

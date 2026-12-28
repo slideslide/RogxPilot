@@ -916,8 +916,46 @@ internal static class Inspect
         Check(exported["Trend"]!.AsArray().Count == 28 && exported["Channel"]!.ToString() == "simulation", "trend count and simulation channel");
         Check(exported["SlowLimitW"]!.GetValue<double>() == 15 && exported["FastLimitW"]!.GetValue<double>() == 22, "limits in diagnostic export");
         File.WriteAllBytes(Path.Combine(path, "synthetic-report.json"), bytes);
+        ReportRotationTests(bytes);
+        foreach (string? line in new[] { null, "", "{\"Ok\":", "{}", "[]", "{\"Ok\":\"true\"}" })
+        {
+            bool lost = false;
+            try { PilotClient.ParseReply(line); }
+            catch (Exception e) when (e is IOException or JsonException) { lost = true; }
+            Check(lost, "incomplete reply triggers query: " + (line ?? "EOF"));
+        }
+        Check(!PilotClient.ParseReply("{\"Ok\":false}")["Ok"]!.GetValue<bool>(), "a rejection is a complete reply");
         PilotState.InitializePreview();
     }
+
+    private static void ReportRotationTests(byte[] bytes)
+    {
+        string folder = Path.Combine(path, "reports");
+        var files = new List<string>();
+        for (int index = 0; index < 5; index++)
+        {
+            string file = Path.Combine(folder, LocalReport.WriteReport(folder, bytes));
+            File.SetLastWriteTimeUtc(file, DateTime.UnixEpoch.AddDays(index));
+            files.Add(file);
+        }
+        Check(files.Distinct().Count() == 5, "five separate reports");
+        bool refused = false;
+        try { LocalReport.WriteReport(folder, new byte[65537]); }
+        catch (InvalidDataException) { refused = true; }
+        Check(refused, "reject oversized report");
+        bool failed = false;
+        using (File.Open(files[0], FileMode.Open, FileAccess.Read, FileShare.None))
+        {
+            try { LocalReport.WriteReport(folder, "{}"u8.ToArray()); }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException) { failed = true; }
+        }
+        Check(failed && Directory.GetFiles(folder).Length == 5 && files.All(f => File.ReadAllBytes(f).SequenceEqual(bytes)),
+            "failed replacement keeps all reports and cleans temporary file");
+        string replaced = LocalReport.WriteReport(folder, "{}"u8.ToArray());
+        Check(replaced == Path.GetFileName(files[0]) && File.ReadAllText(files[0]) == "{}" &&
+            Directory.GetFiles(folder).Length == 5, "recovered export replaces oldest only");
+    }
+
     static void SourceTests()
     {
         var file = Path.Combine(path, "fake.json");
