@@ -1,35 +1,95 @@
 using System.Diagnostics;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
+using Microsoft.Win32;
 
 namespace RogxPowerDaemon;
 
 internal static class Program
 {
     [STAThread]
-    private static async Task<int> Main(string[] args)
+    private static int Main(string[] args)
     {
         ApplicationConfiguration.Initialize();
-        if (args.Length > 0 && args[0] == "--selftest") { await PilotState.Refresh(); return Render(args.Length > 1 ? args[1] : Path.Combine(AppContext.BaseDirectory, "selftest")); }
-        if (args.Length >= 3 && args[0] == "--benchmark") return await Benchmark(args[1], args[2]);
-        Application.Run(new TrayApp()); return 0;
+        if (args.Length >= 2 && args[0] == "--selftest")
+        {
+            if (Process.GetCurrentProcess().SessionId != 0) return 2;
+            Directory.CreateDirectory(args[1]);
+            PilotState.RefreshSync();
+            foreach (var mode in new[] { "widget", "center", "quick" })
+            {
+                using Form form = mode == "widget" ? new WidgetForm() : new CenterForm(mode == "quick");
+                if (form is WidgetForm widget)
+                {
+                    widget.Show();
+                    widget.ToggleClickThrough();
+                    widget.ToggleClickThrough();
+                    using (var current = widget.Render(true)) current.Save(Path.Combine(args[1], "current.png"));
+                    var original = PilotState.Data;
+                    PilotState.Demo(342, 78);
+                    foreach (string layout in new[] { "标准", "极简", "详细", "光弦" })
+                    {
+                        widget.SetTheme(layout == "光弦");
+                        widget.SetLayout(layout == "光弦" ? "标准" : layout);
+                        using var display = widget.Render(true);
+                        display.Save(Path.Combine(args[1], layout + ".png"));
+                    }
+                    PilotState.Demo(738, 12);
+                    widget.SetTheme(false);
+                    widget.SetLayout("极简");
+                    using (var low = widget.Render(true)) low.Save(Path.Combine(args[1], "low.png"));
+                    PilotState.Restore(original);
+                    continue;
+                }
+                using var bmp = Snapshot(form);
+                bmp.Save(Path.Combine(args[1], mode + ".png"));
+                var tabs = form.Controls.OfType<TabControl>().Single();
+                for (int i = 1; i < tabs.TabCount; i++)
+                {
+                    tabs.SelectedIndex = i;
+                    using var panel = Snapshot(form);
+                    panel.Save(Path.Combine(args[1], mode + i + ".png"));
+                }
+            }
+            return 0;
+        }
+        if (args.Length == 3 && args[0] == "--benchmark" && int.TryParse(args[2], out int seconds) && seconds is > 0 and <= 600)
+        {
+            using Form form = args[1] == "widget" ? new WidgetForm() : new CenterForm();
+            var clock = Stopwatch.StartNew();
+            while (clock.Elapsed.TotalSeconds < seconds)
+            {
+                PilotState.RefreshSync();
+                using var image = form is WidgetForm w ? w.Render(true) : Snapshot(form);
+                Thread.Sleep(args[1] == "widget" ? 8000 : 1000);
+            }
+            return 0;
+        }
+        using var mutex = new Mutex(true, @"Local\RogxPilot.Tray", out var created);
+        if (created) Application.Run(new TrayApp(args.SequenceEqual(new[] { "--compare" })));
+        return 0;
     }
-    private static int Render(string dir)
+
+    private static Bitmap Snapshot(Form form)
     {
-        Directory.CreateDirectory(dir);
-        using var center = new CenterForm(); using var widget = new WidgetForm();
-        foreach (var (form, name) in new[] { ((Form)center, "center.png"), ((Form)widget, "widget.png") })
-        { form.Size = name == "center.png" ? new Size(1080, 720) : new Size(430, 270); form.Opacity = 0; form.Show(); Application.DoEvents(); using var bmp = new Bitmap(form.Width, form.Height); form.DrawToBitmap(bmp, new Rectangle(Point.Empty, bmp.Size)); bmp.Save(Path.Combine(dir, name)); form.Hide(); }
-        Console.WriteLine("Rendered center.png and widget.png to " + dir); return 0;
-    }
-    private static async Task<int> Benchmark(string mode, string count)
-    {
-        if (mode is not ("widget" or "center" or "hidden") || !int.TryParse(count, out var seconds) || seconds is < 1 or > 600) return 2;
-        using Form form = mode == "widget" ? new WidgetForm() : new CenterForm(); form.CreateControl(); var sw = Stopwatch.StartNew(); var renders = 0;
-        while (sw.Elapsed.TotalSeconds < seconds) { await PilotState.Refresh(); if (mode != "hidden") { using var bmp = new Bitmap(form.Width, form.Height); form.DrawToBitmap(bmp, new Rectangle(Point.Empty, bmp.Size)); renders++; } await Task.Delay(mode == "widget" ? 8000 : 1000); }
-        Console.WriteLine($"mode={mode} seconds={seconds} renders={renders} cpu_ms={Process.GetCurrentProcess().TotalProcessorTime.TotalMilliseconds:0}"); return 0;
+        // Render directly into a bitmap, including during non-interactive SSH checks.
+        if (!form.Visible && Process.GetCurrentProcess().SessionId == 0)
+        {
+            form.ShowInTaskbar = false;
+            form.StartPosition = FormStartPosition.Manual;
+            form.Location = new Point(-20000, -20000);
+            form.Opacity = 0;
+            form.Show();
+        }
+        Application.DoEvents();
+        form.PerformLayout();
+        var bmp = new Bitmap(form.Width, form.Height);
+        form.DrawToBitmap(bmp, new Rectangle(Point.Empty, bmp.Size));
+        return bmp;
     }
 }
 
@@ -37,228 +97,294 @@ internal static class PilotState
 {
     private const string PathName = "C:/ProgramData/RogxPowerDaemon/state.json";
     public static JsonObject Data { get; private set; } = new();
+    internal static void Demo(int minutes, int battery) => Data = new JsonObject
+    {
+        ["MinutesLeft"] = minutes, ["PowerSource"] = "BAT", ["BatteryPercent"] = battery,
+        ["Energy"] = new JsonObject { ["Watts"] = 9.6 }, ["Options"] = new JsonObject { ["Bias"] = 0 }
+    };
+    internal static void Restore(JsonObject data) => Data = data;
     public static event Action? Changed;
-    public static async Task Refresh()
-    { try { if (!File.Exists(PathName)) return; var data = JsonNode.Parse(await File.ReadAllTextAsync(PathName, Encoding.UTF8)) as JsonObject; if (data is not null) { Data = data; Changed?.Invoke(); } } catch (IOException) { } catch (JsonException) { } catch (UnauthorizedAccessException) { } }
-    public static string Get(string path, string fallback = "—") { JsonNode? n = Data; foreach (var p in path.Split('.')) n = n is JsonObject o && o.TryGetPropertyValue(p, out var x) ? x : null; return n?.ToString() is { Length: > 0 } s ? s : fallback; }
-    public static async Task<string> Send(object patch)
-    { try { using var p = new NamedPipeClientStream(".", "RogxPilot.v3", PipeDirection.InOut, PipeOptions.Asynchronous); using var c = new CancellationTokenSource(TimeSpan.FromSeconds(2)); await p.ConnectAsync(c.Token); using var rd = new StreamReader(p, Encoding.UTF8, false, 1024, true); using var wr = new StreamWriter(p, new UTF8Encoding(false), 1024, true) { AutoFlush = true }; await wr.WriteLineAsync(JsonSerializer.Serialize(patch)); return await rd.ReadLineAsync(c.Token) ?? "守护进程未返回结果"; } catch (Exception e) when (e is IOException or OperationCanceledException or UnauthorizedAccessException) { return "管道连接失败：" + e.Message; } }
+    private static DateTime _read;
+    public static void RefreshSync()
+    {
+        try
+        {
+            var modified = File.GetLastWriteTimeUtc(PathName);
+            if (DateTime.UtcNow - modified > TimeSpan.FromSeconds(18))
+            {
+                if (Data.Count > 0) { Data = new(); Changed?.Invoke(); }
+                return;
+            }
+            if (_read == modified) return;
+            using var stream = File.Open(PathName, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            if (JsonNode.Parse(stream) is not JsonObject data) return;
+            Data = data;
+            _read = modified;
+            Changed?.Invoke();
+        }
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException) { }
+    }
+
+    public static string Get(string path, string fallback = "—")
+    {
+        JsonNode? n = Data;
+        foreach (var p in path.Split('.')) n = n is JsonObject o ? o[p] : null;
+        return n?.ToString() is { Length: > 0 } s ? s : fallback;
+    }
+
+    public static int GetInt(string path, int fallback = 0) => int.TryParse(Get(path), out var n) ? n : fallback;
+    public static bool GetBool(string path, bool fallback = false) => bool.TryParse(Get(path), out var b) ? b : fallback;
+
+    public static async Task<string?> Send(object patch)
+    {
+        try
+        {
+            using var p = new NamedPipeClientStream(".", "RogxPilot.v3", PipeDirection.InOut, PipeOptions.Asynchronous,
+                TokenImpersonationLevel.Identification);
+            using var c = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            await p.ConnectAsync(c.Token);
+            await p.WriteAsync(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(patch) + "\n"), c.Token);
+            using var input = new StreamReader(p);
+            var answer = JsonNode.Parse(await input.ReadLineAsync().WaitAsync(c.Token) ?? "{}");
+            if (answer?["Ok"]?.GetValue<bool>() == true) return null;
+            return answer?["Error"]?.ToString() ?? "未收到有效回复";
+        }
+        catch (Exception e) when (e is IOException or JsonException or OperationCanceledException or UnauthorizedAccessException)
+        { return "守护服务暂时不可用，请稍后再试。"; }
+    }
 }
 
 internal static class Style
 {
-    public static readonly Color Bg = Color.FromArgb(16, 19, 25), Card = Color.FromArgb(32, 38, 48), Fg = Color.FromArgb(235, 239, 246), Dim = Color.FromArgb(151, 162, 179), Blue = Color.FromArgb(105, 181, 255);
-    public static Label Label(string s, int size = 10, bool bold = false, Color? color = null) => new() { Text = s, AutoSize = true, ForeColor = color ?? Fg, Font = new Font("Microsoft YaHei UI", size, bold ? FontStyle.Bold : FontStyle.Regular), Margin = new Padding(5, 7, 5, 7) };
-    public static Button Button(string s, Action click) { var b = new Button { Text = s, AutoSize = true, BackColor = Card, ForeColor = Fg, FlatStyle = FlatStyle.Flat, Font = new Font("Microsoft YaHei UI", 9), Padding = new Padding(8, 4, 8, 4), Margin = new Padding(4) }; b.FlatAppearance.BorderColor = Color.FromArgb(62, 72, 88); b.Click += (_, _) => click(); return b; }
+    public static readonly Color Bg = Color.FromArgb(12, 12, 14), Card = Color.FromArgb(29, 30, 33),
+        Fg = Color.FromArgb(235, 239, 246), Dim = Color.FromArgb(162, 176, 194), Blue = Color.FromArgb(228, 230, 236);
+    public static Label Label(string s, int size = 10, bool bold = false, Color? color = null) => new()
+    {
+        Text = s, AutoSize = true, ForeColor = color ?? Fg,
+        Font = new Font("Microsoft YaHei UI", size, bold ? FontStyle.Bold : FontStyle.Regular), Margin = new Padding(5, 7, 5, 7)
+    };
+    public static Button Button(string s, Action click)
+    {
+        var b = new Button { Text = s, AutoSize = true, BackColor = Card, ForeColor = Fg, FlatStyle = FlatStyle.Flat,
+            Font = new Font("Microsoft YaHei UI", 9), Padding = new Padding(8, 4, 8, 4), Margin = new Padding(4) };
+        b.FlatAppearance.BorderColor = Color.FromArgb(62, 72, 88);
+        b.Click += (_, _) => click();
+        return b;
+    }
     public static FlowLayoutPanel Row() => new() { AutoSize = true, Dock = DockStyle.Top, WrapContents = true, Margin = new Padding(0, 3, 0, 6) };
-    public static async void Send(object patch) => MessageBox.Show(await PilotState.Send(patch), "ROGX Pilot");
+    public static async void Send(object patch)
+    {
+        var error = await PilotState.Send(patch);
+        if (error != null) MessageBox.Show(error, "ROGX Pilot", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        else
+        {
+            await Task.Delay(450);
+            PilotState.RefreshSync();
+        }
+    }
 }
 
 internal sealed class TrayApp : ApplicationContext
 {
-    private readonly NotifyIcon icon;
-    private readonly System.Windows.Forms.Timer timer = new() { Interval = 1000 };
-    private CenterForm? quickPanel;
-    private CenterForm? controlCenter;
-    private WidgetForm? widget;
-    public TrayApp()
+    private readonly NotifyIcon _icon;
+    private readonly System.Windows.Forms.Timer _timer = new();
+    private CenterForm? _quick, _center;
+    private WidgetForm? _widget;
+    private bool _locked;
+    private readonly DisplayEvents _display = new();
+
+    public TrayApp(bool compare)
     {
-        icon = new NotifyIcon { Text = "ROGX Pilot", Icon = SystemIcons.Application, Visible = true, ContextMenuStrip = new ContextMenuStrip() };
-        icon.ContextMenuStrip.Items.Add("快捷控制", null, (_, _) => OpenQuick());
-        icon.ContextMenuStrip.Items.Add("控制中心", null, (_, _) => OpenCenter());
-        icon.ContextMenuStrip.Items.Add("显示桌面组件", null, (_, _) => ToggleWidget());
-        icon.ContextMenuStrip.Items.Add("切换组件鼠标穿透", null, (_, _) => widget?.ToggleClickThrough());
-        icon.ContextMenuStrip.Items.Add("退出", null, (_, _) => ExitThread());
-        icon.DoubleClick += (_, _) => OpenQuick();
-        timer.Tick += async (_, _) =>
+        var menu = new ContextMenuStrip();
+        _icon = new NotifyIcon { Text = "ROGX Pilot", Icon = TrayIcon(), Visible = true, ContextMenuStrip = menu };
+        menu.Items.Add("快捷控制", null, (_, _) => Open(true));
+        menu.Items.Add("控制中心", null, (_, _) => Open(false));
+        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add("显示 / 隐藏桌面组件", null, (_, _) => ToggleWidget());
+        menu.Items.Add("切换鼠标穿透", null, (_, _) => _widget?.ToggleClickThrough());
+        var layouts = new ToolStripMenuItem("组件布局");
+        foreach (var name in new[] { "极简", "标准", "详细" })
+            layouts.DropDownItems.Add(name, null, (_, _) => { if (_widget == null) ToggleWidget(); _widget?.SetLayout(name); });
+        menu.Items.Add(layouts);
+        menu.Items.Add("月蚀 · 35%", null, (_, _) => { if (_widget == null) ToggleWidget(); _widget?.SetTheme(false); });
+        menu.Items.Add("光弦 · 38%", null, (_, _) => { if (_widget == null) ToggleWidget(); _widget?.SetTheme(true); });
+        var tasks = new ToolStripMenuItem("计量同一应用的重复任务");
+        tasks.DropDownItems.Add("开始 · 离电，开启学习，固定手动档", null, (_, _) => Style.Send(new { Task = "start" }));
+        tasks.DropDownItems.Add("完成一次 · 至少 30 秒", null, (_, _) => Style.Send(new { Task = "complete" }));
+        tasks.DropDownItems.Add("放弃样本", null, (_, _) => Style.Send(new { Task = "cancel" }));
+        var status = tasks.DropDownItems.Add("状态");
+        status.Enabled = false;
+        tasks.DropDownOpening += (_, _) => { PilotState.RefreshSync(); status.Text = PilotState.Get("Diagnostics.TaskStatus"); };
+        menu.Items.Add(tasks);
+        menu.Items.Add("退出托盘", null, (_, _) => ExitThread());
+        _icon.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) Open(true); };
+        _timer.Tick += (_, _) =>
         {
-            var panelOpen = quickPanel?.Visible == true && quickPanel.WindowState != FormWindowState.Minimized || controlCenter?.Visible == true && controlCenter.WindowState != FormWindowState.Minimized;
-            if (!panelOpen) { timer.Stop(); return; }
-            await PilotState.Refresh();
+            if (!CanDraw(_quick) && !CanDraw(_center) && !CanDraw(_widget)) return;
+            PilotState.RefreshSync();
         };
+        _display.Changed += UpdateTimer;
+        SystemEvents.SessionSwitch += SessionChanged;
+        if (compare) Application.Idle += BeginComparison;
     }
-    private void OpenQuick() { quickPanel ??= new CenterForm(true); quickPanel.FormClosed += (_, _) => quickPanel = null; quickPanel.Show(); quickPanel.BringToFront(); timer.Start(); _ = PilotState.Refresh(); }
-    private void OpenCenter() { controlCenter ??= new CenterForm(); controlCenter.FormClosed += (_, _) => controlCenter = null; controlCenter.Show(); controlCenter.BringToFront(); timer.Start(); _ = PilotState.Refresh(); }
-    private void ToggleWidget() { if (widget?.Visible == true) widget.Hide(); else { widget ??= new WidgetForm(); widget.FormClosed += (_, _) => widget = null; widget.Show(); } }
-    protected override void ExitThreadCore() { timer.Stop(); icon.Visible = false; icon.Dispose(); quickPanel?.Close(); controlCenter?.Close(); widget?.Close(); base.ExitThreadCore(); }
-}
 
-internal sealed class CenterForm : Form
-{
-    private readonly FlowLayoutPanel content = new() { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoScroll = true, Padding = new Padding(22, 8, 22, 20) };
-    private readonly Dictionary<string, Label> liveSections = new();
-    private readonly bool quick;
-    public CenterForm(bool quick = false)
+    [DllImport("user32.dll")] private static extern bool DestroyIcon(IntPtr icon);
+    private static Icon TrayIcon()
     {
-        this.quick = quick; Text = quick ? "ROGX Pilot · 快捷控制" : "ROGX Pilot · 控制中心"; BackColor = Style.Bg; ForeColor = Style.Fg; Font = new Font("Microsoft YaHei UI", 9); MinimumSize = new Size(760, 540); Size = new Size(1080, 720); AutoScaleMode = AutoScaleMode.Dpi;
-        var head = new Panel { Dock = DockStyle.Top, Height = 70, BackColor = Color.FromArgb(24, 29, 38), Padding = new Padding(22, 12, 10, 6) }; head.Controls.Add(Style.Label("ROGX Pilot", 20, true, Style.Blue)); Controls.Add(content); Controls.Add(head); head.BringToFront(); Build(); PilotState.Changed += RefreshState; FormClosed += (_, _) => PilotState.Changed -= RefreshState;
+        using var bitmap = new Bitmap(32,32);
+        using var graphics = Graphics.FromImage(bitmap);
+        graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        graphics.FillEllipse(Brushes.Black,0,0,32,32);
+        foreach (int x in new[] { 3,11 }) graphics.FillPolygon(Brushes.White,new Point[] { new(x,23), new(x+10,8),new(x+15,8),new(x+5,23) });
+        graphics.FillPolygon(Brushes.White,new Point[] { new(20,23),new(24,17),new(28,23) });
+        var handle = bitmap.GetHicon();
+        try { using var icon = Icon.FromHandle(handle); return (Icon)icon.Clone(); }
+        finally { DestroyIcon(handle); }
     }
-    private void Build()
-    {
-        Section("overview", "实时概览", OverviewText());
-        Section("decision", "智能决策", DecisionText());
-        Section("sensors", "CPU / SoC / 图形", SensorsText());
-        if (!quick) Section("cores", "逐核 CO 与休眠率", PerCoreSummary());
-        var r = Style.Row();
-        r.Controls.Add(Style.Button("自动", () => Style.Send(new { Enabled = true, Mode = "auto" })));
-        r.Controls.Add(Style.Button("手动", () => Style.Send(new { Enabled = true, Mode = "manual" })));
-        r.Controls.Add(Style.Button("暂停调档", () => Style.Send(new { Enabled = false })));
-        foreach (var x in new[] { ("续航优先", -2), ("均衡", 0), ("性能优先", 2) })
-            r.Controls.Add(Style.Button(x.Item1, () => Style.Send(new { Bias = x.Item2 })));
-        content.Controls.Add(r);
-        var settings = Style.Row(); settings.Controls.Add(Style.Label("目标续航")); var mins = new NumericUpDown { Minimum = 0, Maximum = 720, Width = 74 }; settings.Controls.Add(mins); settings.Controls.Add(Style.Button("保存", () => Style.Send(new { TargetMinutes = (int)mins.Value }))); settings.Controls.Add(Style.Label("充电上限")); var charge = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 72 }; charge.Items.AddRange(new object[] { "自动", "60%", "70%", "80%", "90%", "100%" }); charge.SelectedIndex = 0; settings.Controls.Add(charge); settings.Controls.Add(Style.Button("保存", () => Style.Send(new { ChargeLimit = charge.SelectedIndex == 0 ? 0 : 60 + (charge.SelectedIndex - 1) * 10 }))); settings.Controls.Add(Style.Label("刷新率")); foreach (var hz in new[] { 0, 60, 180 }) settings.Controls.Add(Style.Button(hz == 0 ? "自动刷新" : hz + " Hz", () => Style.Send(new { RefreshHz = hz }))); content.Controls.Add(settings);
-        var tiers = Style.Row(); foreach (var tier in new[] { "Idle", "Light", "Work", "Compute", "Graphics" }) tiers.Controls.Add(Style.Button(tier, () => Style.Send(new { ManualTier = tier }))); foreach (var fps in new[] { 30, 60, 90, 120, 180 }) tiers.Controls.Add(Style.Button(fps + " FPS", () => Style.Send(new { TargetFps = fps }))); content.Controls.Add(tiers);
-        if (quick) return;
-        Section("apps", "应用策略与判断反馈", "反馈与当前 AppId 一起发送"); var apps = Style.Row(); foreach (var c in new[] { ("自动", "auto"), ("游戏", "game"), ("视频", "video"), ("浏览器", "browser"), ("开发", "development"), ("远程", "remote"), ("办公", "office"), ("其他", "other") }) apps.Controls.Add(Style.Button(c.Item1, () => Style.Send(new { Feedback = c.Item2, AppId = PilotState.Get("AppId", "unknown") }))); content.Controls.Add(apps);
-        Section("scenes", "场景编辑", "选择场景后，点击偏置数值保存");
-        var scenes = Style.Row();
-        var selection = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 195 };
-        foreach (var location in new[] { "Home", "Away" })
-        foreach (var source in new[] { "AC", "PD", "BAT" })
-        foreach (var lid in new[] { "Open", "Closed" })
-            selection.Items.Add($"{location}_{source}_{lid}");
-        selection.SelectedItem = PilotState.Get("ActiveScenario");
-        if (selection.SelectedIndex < 0) selection.SelectedItem = "Home_BAT_Open";
-        scenes.Controls.Add(selection);
-        foreach (var bias in new[] { -2, -1, 0, 1, 2 })
-            scenes.Controls.Add(Style.Button("场景偏置 " + bias, () => Style.Send(new { Scene = selection.Text, SceneBias = bias })));
-        content.Controls.Add(scenes);
-        var opts = Style.Row(); opts.Controls.Add(Style.Button("学习开", () => Style.Send(new { Learn = true }))); opts.Controls.Add(Style.Button("学习关", () => Style.Send(new { Learn = false }))); opts.Controls.Add(Style.Button("软调度开", () => Style.Send(new { SoftPlacement = true }))); opts.Controls.Add(Style.Button("软调度关", () => Style.Send(new { SoftPlacement = false }))); opts.Controls.Add(Style.Button("自适应帧率开", () => Style.Send(new { AdaptiveFrames = true }))); opts.Controls.Add(Style.Button("自适应帧率关", () => Style.Send(new { AdaptiveFrames = false }))); opts.Controls.Add(Style.Button("后台节能开", () => Style.Send(new { EcoBackground = true }))); opts.Controls.Add(Style.Button("后台节能关", () => Style.Send(new { EcoBackground = false }))); foreach (var n in new[] { 5, 15, 30, 60 }) opts.Controls.Add(Style.Button("限时释放 " + n + " 分钟", () => Style.Send(new { BoostMinutes = n }))); content.Controls.Add(opts);
-        Section("history", "学习与历史", HistorySummary()); Section("diagnostics", "诊断与回退", DiagnosticsSummary()); content.Controls.Add(Style.Button("禁用逐核 CO（需确认）", () => { if (MessageBox.Show("发送 ResetPerCore 请求并禁用逐核功能？", "确认操作", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes) Style.Send(new { ResetPerCore = true }); }));
-    }
-    private void Section(string key, string title, string text)
-    {
-        var panel = new Panel { Width = 980, Height = 58, BackColor = Style.Card, Padding = new Padding(12, 4, 8, 4), Margin = new Padding(0, 5, 0, 5) };
-        panel.Controls.Add(Style.Label(title, 10, true, Style.Blue));
-        var value = Style.Label(text, 10);
-        panel.Controls.Add(value);
-        liveSections[key] = value;
-        content.Controls.Add(panel);
-    }
-    private string OverviewText() => $"整机放电 {PilotState.Get("Energy.Watts")} W     预计 {PilotState.Get("MinutesLeft")} 分钟     电量 {PilotState.Get("Energy.RemainingWh")} / {PilotState.Get("Energy.FullWh")} Wh";
-    private string DecisionText() => PilotState.Get("Decision", "等待守护进程状态") + "   ·   " + PilotState.Get("Category") + "   ·   " + PilotState.Get("AppId");
-    private string SensorsText() => $"核心 {PilotState.Get("Sensors.CoreWatts")} W   封装 {PilotState.Get("Sensors.PackageWatts")} W   CC6 {PilotState.Get("Sensors.Cc6")}%   GPU {PilotState.Get("Sensors.GfxMHz")} MHz   温度 {PilotState.Get("Sensors.Temp")}°C";
-    internal static string HistorySummary() => SummarizeJson(PilotState.Data["History"], "暂无学习历史");
-    private static string DiagnosticsSummary() => SummarizeJson(PilotState.Data["Diagnostics"], "暂无诊断");
-    private static string SummarizeJson(JsonNode? node, string empty)
-    {
-        if (node is null) return empty;
-        if (node is JsonArray array) return array.Count == 0 ? empty : $"记录 {array.Count} 条，最近 {ShortValue(array[^1])}";
-        if (node is JsonObject obj)
-        {
-            var count = obj["Count"]?.ToString();
-            if (count is null && obj["Entries"] is JsonArray entries) count = entries.Count.ToString();
-            var latest = obj["Latest"] ?? obj["Last"] ?? obj["Summary"];
-            if (count is not null || latest is not null) return $"记录 {count ?? "—"} 条，最近 {ShortValue(latest)}";
-            return string.Join(" · ", obj.Take(3).Select(pair => pair.Key + " " + ShortValue(pair.Value)));
-        }
-        return ShortValue(node);
-    }
-    private static string ShortValue(JsonNode? node)
-    {
-        var value = node?.ToString() ?? "—";
-        return value.Length > 100 ? value[..100] + "…" : value;
-    }
-    private static string PerCoreSummary()
-    {
-        var cc6 = PilotState.Data["Sensors"]?["CoreCc6"] as JsonArray;
-        var power = PilotState.Data["Sensors"]?["CorePower"] as JsonArray;
-        var offsets = PilotState.Data["AppliedCoreOffsets"] as JsonArray;
-        var count = Math.Max(offsets?.Count ?? 0, Math.Max(cc6?.Count ?? 0, power?.Count ?? 0));
-        if (count == 0) return "逐核传感器数据暂不可用";
-        static string Value(JsonArray? values, int i, string unit = "") =>
-            values != null && i < values.Count && values[i] is JsonNode node ? node.ToString() + unit : "—";
-        var items = new List<string>();
-        for (var i = 0; i < count; i++)
-            items.Add($"C{i}: CO {Value(offsets, i)} / {Value(power, i, " W")} / CC6 {Value(cc6, i, "%")}");
-        return string.Join("    ", items);
-    }
-    private void RefreshState()
-    {
-        if (IsDisposed || !IsHandleCreated) return;
-        BeginInvoke(() =>
-        {
-            liveSections["overview"].Text = OverviewText();
-            liveSections["decision"].Text = DecisionText();
-            liveSections["sensors"].Text = SensorsText();
-            if (liveSections.TryGetValue("cores", out var cores)) cores.Text = PerCoreSummary();
-            if (liveSections.TryGetValue("history", out var history)) history.Text = HistorySummary();
-            if (liveSections.TryGetValue("diagnostics", out var diagnostics)) diagnostics.Text = DiagnosticsSummary();
-        });
-    }
-}
 
-internal sealed class WidgetForm : Form
-{
-    private readonly Label main = Style.Label("读取状态中…", 15, true);
-    private readonly Label detail = Style.Label("", 10, false, Style.Dim);
-    private readonly System.Windows.Forms.Timer timer = new() { Interval = 8000 };
-    private int view;
-    private bool clickThrough;
-    private long originalExtendedStyle;
-    private bool styleCaptured;
-    public WidgetForm()
+    private async void BeginComparison(object? sender, EventArgs args)
     {
-        Text = "ROGX Pilot Widget"; FormBorderStyle = FormBorderStyle.None; ShowInTaskbar = false; TopMost = true; BackColor = Style.Bg; Opacity = .94; Size = new Size(430, 300); AutoScaleMode = AutoScaleMode.Dpi;
-        var stack = new FlowLayoutPanel { Dock = DockStyle.Fill, FlowDirection = FlowDirection.TopDown, WrapContents = false, Padding = new Padding(18), BackColor = Style.Bg };
-        Controls.Add(stack); stack.Controls.Add(Style.Label("ROGX  PILOT", 10, true, Style.Blue)); stack.Controls.Add(main); stack.Controls.Add(detail);
-        var buttons = Style.Row(); buttons.Controls.Add(Style.Button("切换布局", () => { view = (view + 1) % 3; UpdateData(); })); buttons.Controls.Add(Style.Button("鼠标穿透", ToggleClickThrough)); buttons.Controls.Add(Style.Button("控制中心", () => { using var c = new CenterForm(); c.ShowDialog(this); })); stack.Controls.Add(buttons);
-        Point origin = Point.Empty; bool moving = false; MouseDown += (_, e) => { if (!clickThrough && e.Button == MouseButtons.Left) { moving = true; origin = e.Location; } }; MouseMove += (_, e) => { if (moving) Location = new Point(Left + e.X - origin.X, Top + e.Y - origin.Y); }; MouseUp += (_, _) => moving = false;
-        timer.Tick += async (_, _) => { if (!PresentationVisible()) { timer.Stop(); return; } await PilotState.Refresh(); UpdateData(); };
-        Shown += async (_, _) => { CaptureWindowStyle(); await PilotState.Refresh(); UpdateData(); timer.Start(); };
-        VisibleChanged += (_, _) => { if (Visible) timer.Start(); else timer.Stop(); };
-        FormClosed += (_, _) => timer.Dispose();
-    }
-    public void ToggleClickThrough()
-    {
-        if (!IsHandleCreated) return;
-        CaptureWindowStyle();
-        clickThrough = !clickThrough;
-        var current = GetWindowLong(Handle, -20).ToInt64();
-        var next = clickThrough ? current | 0x20L : (current & ~0x20L) | (originalExtendedStyle & 0x20L);
-        SetWindowLong(Handle, -20, new IntPtr(next));
-    }
-    private void CaptureWindowStyle()
-    {
-        if (styleCaptured || !IsHandleCreated) return;
-        originalExtendedStyle = GetWindowLong(Handle, -20).ToInt64();
-        styleCaptured = true;
-    }
-    private void UpdateData()
-    {
-        main.Text = PilotState.Get("Energy.Watts") + " W    ·    " + PilotState.Get("MinutesLeft") + " 分钟";
-        var trend = CenterForm.HistorySummary();
-        var overview = "场景 " + PilotState.Get("Category");
-        var standard = overview + Environment.NewLine + "近期 " + trend + Environment.NewLine + "核心 " + PilotState.Get("Sensors.CoreWatts") + " W   封装 " + PilotState.Get("Sensors.PackageWatts") + " W";
-        var detailed = standard + Environment.NewLine + "GPU " + PilotState.Get("Sensors.GfxMHz") + " MHz   温度 " + PilotState.Get("Sensors.Temp") + "°C" + Environment.NewLine + "CC6 " + PilotState.Get("Sensors.Cc6") + "%   充电功率 " + PilotState.Get("Energy.ChargeWatts") + " W";
-        detail.Text = view == 0 ? overview : view == 1 ? standard : detailed;
-        Height = view == 0 ? 165 : view == 1 ? 235 : 300;
-    }
-    private bool PresentationVisible() => Visible && WindowState != FormWindowState.Minimized && IsOnDefaultDesktop() && !CoveredByForegroundWindow();
-    private bool CoveredByForegroundWindow()
-    {
-        var foreground = GetForegroundWindow();
-        if (foreground == IntPtr.Zero || foreground == Handle) return false;
-        if (!GetWindowRect(foreground, out var rect)) return false;
-        return rect.Left <= Left && rect.Top <= Top && rect.Right >= Right && rect.Bottom >= Bottom;
-    }
-    private static bool IsOnDefaultDesktop()
-    {
-        var desktop = OpenInputDesktop(0, false, 0x0001);
-        if (desktop == IntPtr.Zero) return false;
+        Application.Idle -= BeginComparison;
+        string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RogxPowerDaemon", DateTime.Now.ToString("yyyyMMdd-HHmmss"));
+        Directory.CreateDirectory(folder);
+        using var proc = Process.GetCurrentProcess();
+        var rows = new List<object>();
         try
         {
-            var name = new System.Text.StringBuilder(128);
-            return GetUserObjectInformation(desktop, 2, name, name.Capacity * 2, out _) && name.ToString().Equals("Default", StringComparison.OrdinalIgnoreCase);
+            foreach (string mode in new[] { "tray", "compact", "expanded", "compact", "tray", "expanded", "tray" })
+            {
+                PilotState.RefreshSync();
+                if (PilotState.Get("PowerSource") != "BAT" || _locked || !_display.Lit || Visible(_center) || Visible(_quick)) break;
+                if (mode == "tray") _widget?.Hide();
+                else
+                {
+                    if (_widget == null)
+                    {
+                        _widget = new WidgetForm(() => Open(false));
+                        _widget.ToggleClickThrough();
+                    }
+                    _widget.SetLayout(mode == "compact" ? "极简" : "标准");
+                    _widget.Show();
+                    using var shot = _widget.Render(true);
+                    shot.Save(Path.Combine(folder, mode + ".png"));
+                }
+                UpdateTimer();
+                await Task.Delay(8000);
+                proc.Refresh();
+                double cpu = proc.TotalProcessorTime.TotalMilliseconds;
+                var start = DateTime.Now;
+                int paints = _widget?.Paints ?? 0;
+                await Task.Delay(32000);
+                proc.Refresh();
+                rows.Add(new { mode, start, end = DateTime.Now, cpuMs = proc.TotalProcessorTime.TotalMilliseconds-cpu,
+                    renders = (_widget?.Paints ?? 0)-paints, visible = CanDraw(_widget), mb = proc.WorkingSet64/1048576.0 });
+                File.WriteAllText(Path.Combine(folder,"comparison.json"),JsonSerializer.Serialize(rows));
+            }
         }
-        finally { CloseDesktop(desktop); }
+        finally { ExitThread(); }
     }
-    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)] private struct WindowRect { public int Left, Top, Right, Bottom; }
-    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] private static extern IntPtr GetWindowLong(IntPtr h, int i);
-    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SetWindowLongPtrW")] private static extern IntPtr SetWindowLong(IntPtr h, int i, IntPtr v);
-    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
-    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr h, out WindowRect r);
-    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern IntPtr OpenInputDesktop(uint flags, bool inherit, uint access);
-    [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool CloseDesktop(IntPtr desktop);
-    [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode, SetLastError = true)] private static extern bool GetUserObjectInformation(IntPtr h, int index, System.Text.StringBuilder info, int length, out int needed);
+
+    private void SessionChanged(object sender, SessionSwitchEventArgs e)
+    {
+        if (e.Reason == SessionSwitchReason.SessionLock) _locked = true;
+        if (e.Reason == SessionSwitchReason.SessionUnlock) _locked = false;
+        UpdateTimer();
+    }
+
+    private void Open(bool quick)
+    {
+        PilotState.RefreshSync();
+        ref var panel = ref (quick ? ref _quick : ref _center);
+        if (panel == null || panel.IsDisposed)
+        {
+            panel = new CenterForm(quick);
+            panel.FormClosed += (_, _) => UpdateTimer();
+            panel.Resize += (_, _) => UpdateTimer();
+            panel.VisibleChanged += (_, _) => UpdateTimer();
+            panel.Activated += (_, _) => PilotState.RefreshSync();
+        }
+        if (panel.WindowState == FormWindowState.Minimized) panel.WindowState = FormWindowState.Normal;
+        panel.Show();
+        panel.Activate();
+        UpdateTimer();
+    }
+
+    private void ToggleWidget()
+    {
+        if (_widget == null || _widget.IsDisposed)
+        {
+            _widget = new WidgetForm(() => Open(false));
+            _widget.FormClosed += (_, _) => UpdateTimer();
+        }
+        if (_widget.Visible) _widget.Hide();
+        else { PilotState.RefreshSync(); _widget.Show(); }
+        UpdateTimer();
+    }
+
+    private void UpdateTimer()
+    {
+        _timer.Stop();
+        if (_locked || !_display.Lit) return;
+        if (Visible(_quick) || Visible(_center)) _timer.Interval = 1000;
+        else if (Visible(_widget)) _timer.Interval = 8000;
+        else return;
+        _timer.Start();
+    }
+
+    private static bool Visible(Form? form) => form is { Visible:true, IsDisposed:false } && form.WindowState != FormWindowState.Minimized;
+    private static bool CanDraw(Form? f)
+    {
+        if (!Visible(f)) return false;
+        var h = GetForegroundWindow();
+        if (h == IntPtr.Zero || h == f!.Handle || !GetWindowRect(h, out var r)) return true;
+        var name = new StringBuilder(64);
+        GetClassName(h, name, name.Capacity);
+        if (name.ToString() is "Progman" or "WorkerW") return true;
+        return !Rectangle.FromLTRB(r.Left, r.Top, r.Right, r.Bottom).Contains(f.Bounds);
+    }
+    [StructLayout(LayoutKind.Sequential)] private struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
+    [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr h, out Rect r);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] private static extern int GetClassName(IntPtr h,StringBuilder name,int max);
+    protected override void ExitThreadCore()
+    {
+        SystemEvents.SessionSwitch -= SessionChanged;
+        _quick?.Close();
+        _center?.Close();
+        _widget?.Close();
+        _timer.Dispose();
+        _display.Dispose();
+        _icon.Visible = false;
+        _icon.Dispose();
+        base.ExitThreadCore();
+    }
+}
+
+internal sealed class DisplayEvents : NativeWindow, IDisposable
+{
+    private readonly IntPtr _token;
+    public bool Lit { get; private set; } = true;
+    public event Action? Changed;
+    public DisplayEvents()
+    {
+        CreateHandle(new CreateParams { Caption = "ROGX Pilot Power Events" });
+        var display = new Guid("2b84c20e-ad23-4ddf-93db-05ffbd7efca5");
+        _token = RegisterPowerSettingNotification(Handle, ref display, 0);
+    }
+    protected override void WndProc(ref Message message)
+    {
+        if (message.Msg == 0x218 && message.WParam == (IntPtr)0x8013 && message.LParam != IntPtr.Zero)
+        {
+            Lit = Marshal.ReadInt32(message.LParam, 20) != 0;
+            Changed?.Invoke();
+        }
+        base.WndProc(ref message);
+    }
+    public void Dispose()
+    {
+        if (_token != IntPtr.Zero) UnregisterPowerSettingNotification(_token);
+        DestroyHandle();
+    }
+    [DllImport("user32.dll")] private static extern IntPtr RegisterPowerSettingNotification(IntPtr h, ref Guid setting, uint flags);
+    [DllImport("user32.dll")] private static extern bool UnregisterPowerSettingNotification(IntPtr token);
 }

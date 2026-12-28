@@ -4,7 +4,7 @@ namespace RogxPowerDaemon;
 
 public sealed class DaemonStateSnapshot
 {
-    public string Version { get; set; } = "2.4";
+    public string Version { get; set; } = "3.0";
     public object Options { get; set; }
     public object Diagnostics { get; set; }
     public object History { get; set; }
@@ -74,6 +74,19 @@ public sealed class DaemonEngine : IDisposable
     private long _burstUntil, _nextBurst;
     private LoadTier _targetTier;
     private readonly PilotControl _control;
+    private readonly CoreProfile _cores;
+    private int? _preferredCcd;
+    private readonly LiveFrames _frames;
+    private PowerSample _sample;
+    private readonly Endurance _endurance = new();
+    private EnduranceResult _forecast;
+    private long _guardUntil;
+    private string _meterSource;
+    private readonly Efficiency _efficiency;
+    private EfficiencyResult _frameDecision;
+    private long _frameHoldUntil;
+    private LoadTier _frameHold;
+    private string _frameApp = "";
     private PilotOptions _options = new();
     private long _nextActivity;
     private readonly Queue<BatteryMeter> _history = new();
@@ -126,6 +139,21 @@ public sealed class DaemonEngine : IDisposable
     {
         _baseDir = baseDir;
         _control = new PilotControl(Path.Combine(baseDir, "PilotData"));
+        _cores = CoreProfile.Load(Path.Combine(baseDir, "PilotData", "cores.json"));
+        _efficiency = new Efficiency(Path.Combine(baseDir, "PilotData"));
+        _frames = new LiveFrames(baseDir);
+        _control.MarkTask = command =>
+        {
+            lock (_lock)
+            {
+                var meter = BatteryMeter.Read(false);
+                var live = meter == null || _sample == null ? null : _sample with
+                {
+                    NowMs = Environment.TickCount64, RemainingWh = meter.RemainingWh
+                };
+                _efficiency.Mark(command, live, _targetTier, _options.Learn && _accepted);
+            }
+        };
         _configPath = Path.Combine(baseDir, "config.json");
         _statePath = Path.Combine(baseDir, "state.json");
         _blockFile = Path.Combine(baseDir, "per-core.disabled");
@@ -396,6 +424,29 @@ public sealed class DaemonEngine : IDisposable
             if (_quietSince.HasValue && tick - _quietSince >= 20000) _pollMs = 5000;
             _decision = adaptive ? "按 CPU、3D 与计算负载调节" : "按供电和开合盖选择固定档";
             bool automatic = adaptive && _options.Enabled && _options.Mode == "auto";
+            bool fresh = (now - _lastTelemetryUtc).TotalSeconds >= 10 || _meterSource != powerSource;
+            if (fresh)
+            {
+                _lastTelemetry = _smu.ReadTelemetrySummary();
+                _energy = BatteryMeter.Read(online);
+                if (_energy != null)
+                {
+                    if (_history.Count == 60) _history.Dequeue();
+                    _history.Enqueue(_energy);
+                }
+                _meterSource = powerSource;
+                _lastTelemetryUtc = now;
+            }
+            var sensors = _smu.Sensors;
+            var sample = new PowerSample(tick, online, powerSource == "PD", lidOpen, !_acYielded, batPct,
+                _energy?.Watts, _energy?.RemainingWh, _energy?.FullWh, _cpuBusy, _gpuBusy, _sampler?.ComputeBusy,
+                _sampler?.VideoBusy, sensors?.CoreWatts, sensors?.PackageWatts, sensors?.Cc6, sensors?.Temp, null, _foreground);
+            _preferredCcd = automatic ? _cores?.Suggest(sample, _options) : null;
+            _sample = sample with { Activity = _foreground with { Kind = "task" } };
+            if (fresh)
+                _forecast = _endurance.Update(sample, _options.TargetMinutes,
+                    _options.ChargeLimit == 0 ? null : _options.ChargeLimit, !awayConfirmed,
+                    tabletMode == 1, _energy?.ChargeWatts, null);
             if (!automatic) _burstUntil = 0;
             int bias = Math.Clamp(_options.Bias + _options.SceneBiases.GetValueOrDefault(key), -2, 2);
             if (automatic)
@@ -422,6 +473,49 @@ public sealed class DaemonEngine : IDisposable
                     : _targetTier == LoadTier.Fixed ? LoadTier.Work : _targetTier;
                 _decision = _options.Enabled ? "手动电池档" : "暂停自动调档";
             }
+            if (automatic && _options.TargetMinutes > 0 && _forecast?.Save == true && !_foreground.BackgroundCritical
+                && _foreground.Category is not ("remote" or "development" or "game") && tier is LoadTier.Work or LoadTier.Light)
+            {
+                tier--;
+                _decision = "预测续航低于目标，轻载降一档";
+            }
+            if (automatic && _options.Learn && bias == 0 && !_foreground.BackgroundCritical && batPct > 20
+                && _foreground.Category is "browser" or "office" or "other" && _efficiency.PreferLower(_sample, tier))
+            {
+                tier--;
+                _decision = "本机标记任务对照，低一档节能超过 8%，耗时增幅在 5% 内";
+            }
+            bool frameEnabled = automatic && _options.AdaptiveFrames && _foreground.Category == "game"
+                && !_foreground.BackgroundCritical && batPct > 20 && _foreground.AppId.Length == 32;
+            if (frameEnabled) _pollMs = Math.Min(_pollMs, 1000);
+            _frames.Read(_foreground.ProcessId, frameEnabled);
+            if (_frameApp != _foreground.AppId || !frameEnabled)
+            {
+                _frameApp = _foreground.AppId;
+                _frameHoldUntil = 0;
+                _frameDecision = null;
+            }
+            if (_frames.NewFrames.Count > 0 && _targetTier != LoadTier.Fixed && _accepted)
+            {
+                double cursor = tick - _frames.NewFrames.Sum();
+                foreach (var duration in _frames.NewFrames)
+                {
+                    cursor += duration;
+                    var frame = sample with { NowMs = (long)cursor, FrameMs = duration,
+                        Activity = _foreground with { Kind = "frames-" + _options.TargetFps } };
+                    _frameDecision = _efficiency.Update(frame, _targetTier, _options.TargetFps, _options.Learn);
+                }
+                if (_frameDecision.Suggested != _targetTier && tick >= _frameHoldUntil)
+                {
+                    _frameHold = _frameDecision.Suggested;
+                    _frameHoldUntil = tick + 10000;
+                }
+                if (tick < _frameHoldUntil)
+                {
+                    tier = _frameHold;
+                    _decision = "帧时间反馈，暂时保持 " + tier;
+                }
+            }
             bool interactive = _foreground.Launched || (_foreground.Kind == "input" && _foreground.IdleMs < 450);
             if (automatic && interactive && tick >= _nextBurst && batPct is > 20 and <= 100)
             {
@@ -439,7 +533,16 @@ public sealed class DaemonEngine : IDisposable
                 tier = LoadTier.Graphics;
                 _decision = "限时性能释放";
             }
+            if (adaptive && _forecast?.ThermalGuard == true) _guardUntil = tick + 30000;
+            if (adaptive && tick < _guardUntil && tier > LoadTier.Work)
+            {
+                tier = LoadTier.Work;
+                _decision = tabletMode == 1 ? "平板模式温升保护" : "温升保护，限制持续负载";
+            }
+            if (_acYielded) _decision = "奥创持有电源控制权";
+            else if (adaptive && batPct is >= 0 and <= 20) _decision += " · 低电量封顶";
             _targetTier = tier;
+            _efficiency.CheckTask(_sample, tier, _options.Learn && _accepted);
             profile = BatteryPolicy.Resolve(profile, tier, batPct);
             if (automatic && Math.Abs(bias) == 2 && batPct > 20)
                 profile.Epp = Math.Clamp(profile.Epp - 3 * Math.Sign(bias), 60, 90);
@@ -512,18 +615,6 @@ public sealed class DaemonEngine : IDisposable
                 }
             }
 
-            if ((now - _lastTelemetryUtc).TotalSeconds >= 10)
-            {
-                _lastTelemetry = _smu.ReadTelemetrySummary();
-                _energy = BatteryMeter.Read(online);
-                if (_energy != null)
-                {
-                    if (_history.Count == 60) _history.Dequeue();
-                    _history.Enqueue(_energy);
-                }
-                _lastTelemetryUtc = now;
-            }
-
             WriteSnapshot(ui, lidOpen, powerSource, chargerRaw, batPct, ssid, isHome, awaySec, tabletMode, key, profile);
         }
     }
@@ -588,8 +679,14 @@ public sealed class DaemonEngine : IDisposable
             Sensors = _smu.Sensors,
             Energy = _energy,
             History = _history,
+            MinutesLeft = _forecast?.MinutesLeft,
             Options = _options,
-            Diagnostics = new { _foreground.BackgroundCritical, _foreground.Fullscreen, ChargeLimit = _lastBatteryLimitSet, Blocked = _blocked },
+            Diagnostics = new {
+                _foreground.BackgroundCritical, _foreground.Fullscreen, ChargeLimit = _lastBatteryLimitSet, Blocked = _blocked,
+                PreferredCcd = _preferredCcd, CoreProfile = _cores,
+                Frames = _frames.Status, Efficiency = _frameDecision, Endurance = _forecast, TaskStatus = _efficiency.TaskStatus,
+                ThermalHold = powerSource == "BAT" && lidOpen && !_acYielded && Environment.TickCount64 < _guardUntil
+            },
             VideoBusyPercent = _sampler?.VideoBusy,
             OwnerMode = _acYielded ? "AcActive" : "DaemonOwned",
             LidOpen = lidOpen,
@@ -647,6 +744,7 @@ public sealed class DaemonEngine : IDisposable
         _whea?.Dispose();
         Stop();
         _activity.Dispose();
+        _frames.Dispose();
         _sampler?.Dispose();
         _smu.Dispose();
         _wakeSignal.Dispose();

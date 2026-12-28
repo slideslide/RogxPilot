@@ -19,6 +19,7 @@ internal sealed record PilotOptions
     public DateTime? BoostUntilUtc { get; init; }
     public bool Learn { get; init; }
     public bool SoftPlacement { get; init; }
+    public HashSet<string> PlacementApps { get; init; } = new();
     public bool AdaptiveFrames { get; init; }
     public bool EcoBackground { get; init; }
     public Dictionary<string, int> SceneBiases { get; init; } = new();
@@ -29,6 +30,8 @@ internal sealed record PilotOptions
         var next = this;
         string scene = null, feedback = null, app = null;
         int? offset = null;
+        string placement = null;
+        bool? allow = null;
         var keys = new HashSet<string>();
         foreach (var field in update.EnumerateObject())
         {
@@ -43,6 +46,8 @@ internal sealed record PilotOptions
                 case "Enabled": next = next with { Enabled = value.GetBoolean() }; break;
                 case "Learn": next = next with { Learn = value.GetBoolean() }; break;
                 case "SoftPlacement": next = next with { SoftPlacement = value.GetBoolean() }; break;
+                case "PlacementApp": placement = value.GetString() ?? throw new InvalidDataException(); break;
+                case "AllowPlacement": allow = value.GetBoolean(); break;
                 case "AdaptiveFrames": next = next with { AdaptiveFrames = value.GetBoolean() }; break;
                 case "EcoBackground": next = next with { EcoBackground = value.GetBoolean() }; break;
                 case "TargetMinutes" when value.GetInt32() is >= 0 and <= 720:
@@ -65,6 +70,15 @@ internal sealed record PilotOptions
         }
         if (keys.Count == 0 || (scene == null) != (offset == null) || (app == null) != (feedback == null))
             throw new InvalidDataException();
+        if ((placement == null) != (allow == null)) throw new InvalidDataException();
+        if (placement != null)
+        {
+            if (!Regex.IsMatch(placement, @"\A[0-9a-f]{32}\z")) throw new InvalidDataException();
+            next = next with { PlacementApps = new(PlacementApps) };
+            if (allow.Value) next.PlacementApps.Add(placement);
+            else next.PlacementApps.Remove(placement);
+            if (next.PlacementApps.Count > 64) throw new InvalidDataException();
+        }
         if (scene != null)
         {
             if (!Regex.IsMatch(scene, @"\A(Home|Away)_(AC|PD|BAT)_(Open|Closed)\z")) throw new InvalidDataException();
@@ -89,6 +103,7 @@ internal sealed class PilotControl
     public PilotOptions Current => _current;
     private readonly PipeSecurity _acl = new();
     private readonly bool _ready;
+    public Action<string> MarkTask { get; set; }
     public PilotControl(string directory)
     {
         _file = Path.Combine(directory, "options.json");
@@ -131,7 +146,10 @@ internal sealed class PilotControl
                     using var doc = JsonDocument.Parse(buffer.AsMemory(0, size));
                     var root = doc.RootElement;
                     bool reset = root.EnumerateObject().Count() == 1 && root.TryGetProperty("ResetPerCore", out var flag) && flag.GetBoolean();
-                    if (!reset)
+                    if (root.EnumerateObject().Count() == 1 && root.TryGetProperty("Task", out var command)
+                        && command.GetString() is "start" or "complete" or "cancel")
+                        MarkTask(command.GetString());
+                    else if (!reset)
                     {
                         var next = Current.Merge(root);
                         File.WriteAllBytes(_file + ".tmp", JsonSerializer.SerializeToUtf8Bytes(next));

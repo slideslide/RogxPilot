@@ -81,3 +81,53 @@ if (args.Length > 1 && args[1] == "sample")
         Thread.Sleep(1000);
     }
 }
+var options = new PilotOptions();
+PilotOptions Merge(string json) => options.Merge(System.Text.Json.JsonDocument.Parse(json).RootElement);
+foreach(var bad in new[]{"{}","{\"ChargeLimit\":101}","{\"TargetMinutes\":-1}","{\"Mode\":\"unlocked\"}","{\"Bias\":3}","{\"SceneBias\":2}","{\"RefreshHz\":90}","{\"Feedback\":\"other\"}","{\"AllowPlacement\":true}"})
+{
+    bool rejected = false;
+    try { Merge(bad); } catch(InvalidDataException) { rejected = true; }
+    Assert(rejected,"must reject "+bad);
+}
+foreach(var scenario in cfg.Scenarios.Keys)
+    Assert(Merge(System.Text.Json.JsonSerializer.Serialize(new { Scene=scenario,SceneBias=1 })).SceneBiases[scenario]==1,scenario);
+var a = new ActivitySignal(30000,"task",new string('a',32),"office",12,false,false,false);
+var ps = new PowerSample(1000,false,false,true,true,72,12,48,64,5,10,0,0,2,7,95,50,null,a);
+var endurance = new Endurance();
+for(int j=0;j<3;j++)
+{
+    var forecast = endurance.Update(ps with { NowMs=1000+10000*j }, 360,null,true,false,null,null);
+    Assert(j<2 ? forecast.MinutesLeft == null : forecast.MinutesLeft==240 && forecast.Save,"forecast");
+}
+Assert(endurance.Update(ps with { NowMs=35000,Temp=95 },0,77,true,true,null,null).ThermalGuard,"hot");
+Assert(endurance.Update(ps with { NowMs=40000,Online=true,Watts=null },0,77,true,false,null,null).MinutesLeft==null,"AC reset");
+var modelDir=Path.Combine(Path.GetTempPath(),"pilot-test-"+Guid.NewGuid());
+var brain=new Efficiency(modelDir);
+foreach(var tier in new[]{LoadTier.Work,LoadTier.Light})
+for(int i=0;i<3;i++)
+{
+    brain.Mark("start",ps,tier,true);
+    brain.Mark("complete",ps with { NowMs=61000,RemainingWh=tier==LoadTier.Work?47.7:47.8 },tier,true);
+}
+Assert(new Efficiency(modelDir).PreferLower(ps,LoadTier.Work),"matched tasks");
+Assert(!brain.PreferLower(ps with {Activity=a with {AppId=new string('b',32)}},LoadTier.Work),"isolated tasks");
+var g=ps with { Activity=a with {Category="game",Kind="frames-60"}, FrameMs=34 };
+EfficiencyResult tailResult=null;
+for(int i=0;i<35;i++)tailResult=brain.Update(g with {NowMs=10000+34*i},LoadTier.Work,60,false);
+Assert(tailResult.Suggested==LoadTier.Compute,"frame tail");
+Assert(brain.Update(g with {NowMs=15000},LoadTier.Work,60,false).Suggested==LoadTier.Work,"stale frame burst discarded");
+Assert(brain.Update(g with {Battery=15},LoadTier.Work,60,false).Suggested==LoadTier.Work,"low charge guard");
+Assert(brain.Update(g with {Owned=false},LoadTier.Work,60,false).Suggested==LoadTier.Work,"AC UI guard");
+Assert(brain.Update(g with {Activity=a with {BackgroundCritical=true}},LoadTier.Work,60,false).Suggested==LoadTier.Work,"critical guard");
+Console.WriteLine($"integrated checks={checks}");
+if(args.Length>2 && args[1]=="frames")
+{
+    using var frames=new LiveFrames("C:/ProgramData/RogxPowerDaemon");
+    for(int i=0;i<8;i++)
+    {
+        frames.Read(int.Parse(args[2]),true);
+        Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(frames.Status));
+        Thread.Sleep(1000);
+    }
+    frames.Read(0,false);
+}

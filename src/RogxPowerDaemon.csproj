@@ -5,13 +5,14 @@
     <UseWindowsForms>true</UseWindowsForms>
     <RollForward>Major</RollForward>
     <ImplicitUsings>enable</ImplicitUsings>
-    <Nullable>disable</Nullable>
+    <Nullable>annotations</Nullable>
     <LangVersion>latest</LangVersion>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>false</SelfContained>
     <AssemblyName>RogxPowerDaemon</AssemblyName>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../modules/Efficiency.cs;../modules/Endurance.cs" />
     <PackageReference Include="System.Management" Version="7.0.0" />
   </ItemGroup>
 </Project>

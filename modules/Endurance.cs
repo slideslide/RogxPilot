@@ -28,6 +28,9 @@ internal sealed class Endurance
             _temperatures.Clear();
         }
         _lastNowMs = s.NowMs;
+        if (s.Online) _discharge.Clear();
+        Trim(_discharge, s.NowMs);
+        Trim(_temperatures, s.NowMs);
 
         if (!s.Online && IsFinitePositive(s.Watts))
         {
@@ -40,7 +43,8 @@ internal sealed class Endurance
             Trim(_temperatures, s.NowMs);
         }
 
-        double? dischargeWatts = Median(_discharge.Select(point => point.Value));
+        double? dischargeWatts = _discharge.Count >= 3 && s.NowMs - _discharge.Peek().At >= 15000
+            ? Median(_discharge.Select(point => point.Value)) : null;
         double? minutesLeft = IsFinitePositive(s.RemainingWh) && IsFinitePositive(dischargeWatts)
             ? 60 * s.RemainingWh!.Value / dischargeWatts!.Value : null;
         if (minutesLeft.HasValue && (minutesLeft.Value <= 0 || minutesLeft.Value >= 100000)) minutesLeft = null;

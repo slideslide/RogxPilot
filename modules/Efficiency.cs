@@ -43,6 +43,7 @@ internal sealed class Efficiency
 
     private sealed class CompletionAggregate
     {
+        public double Seconds { get; set; }
         public int Samples { get; set; }
         public double Units { get; set; }
         public double WattHours { get; set; }
@@ -77,8 +78,9 @@ internal sealed class Efficiency
             if ((int)tier < (int)LoadTier.Fixed || (int)tier > (int)LoadTier.Graphics)
                 return Result(tier, "未知负载档位，保持当前档位");
 
-            string frameKey = s.Activity is null ? string.Empty : MakeWorkloadPrefix(s) + (int)tier;
-            if (!string.Equals(_activeFrameKey, frameKey, StringComparison.Ordinal))
+            string frameKey = s.Activity is null ? string.Empty : MakeWorkloadPrefix(s) + (int)tier + "|" + targetFps + "|" + learn;
+            bool interrupted = _lastFrameAt != long.MinValue && s.NowMs - _lastFrameAt > 2000;
+            if (interrupted || !string.Equals(_activeFrameKey, frameKey, StringComparison.Ordinal))
             {
                 _frames.Clear();
                 _goodSamples = 0;
@@ -96,7 +98,11 @@ internal sealed class Efficiency
                 !activity.BackgroundCritical && s.Battery > 20 &&
                 IsInteractive(activity) && targetFps is >= 15 and <= 360;
             if (!canControl)
+            {
+                _activeFrameKey = string.Empty;
+                ResetEnergyWindow();
                 return Result(tier, "控制条件未满足，保持当前档位");
+            }
 
             if (s.FrameMs is > 0 and <= 1000 && s.NowMs > _lastFrameAt)
             {
@@ -196,6 +202,7 @@ internal sealed class Efficiency
             aggregate.Samples++;
             aggregate.Units += completedUnits;
             aggregate.WattHours += energyWh.Value;
+            aggregate.Seconds += elapsedSeconds;
             aggregate.UpdatedUtcTicks = DateTime.UtcNow.Ticks;
             TrimEvidence();
             Save();
@@ -238,7 +245,7 @@ internal sealed class Efficiency
     private bool IsStableFrameWindow(PowerSample sample, LoadTier tier, double targetFps,
         int renderedFrames, double durationSeconds)
     {
-        if (!string.Equals(_activeFrameKey, MakeWorkloadPrefix(sample) + (int)tier, StringComparison.Ordinal) ||
+        if (!string.Equals(_activeFrameKey, MakeWorkloadPrefix(sample) + (int)tier + "|" + targetFps + "|True", StringComparison.Ordinal) ||
             _frames.Count < MinimumFrameSamples || _frames.Count < Math.Min(renderedFrames, FrameWindow) ||
             renderedFrames / durationSeconds < targetFps * 0.90) return false;
         return _frames.All(frameMs => frameMs <= 1000.0 / targetFps * 1.5);
@@ -264,14 +271,11 @@ internal sealed class Efficiency
                 _energyWindowFrames++;
             }
         }
-        else
-        {
-            _energyWindowStartedAt = sample.NowMs;
-        }
+        if (_energyLastAt == 0) _energyWindowStartedAt = sample.NowMs;
         _energyLastAt = sample.NowMs;
         _energyLastWatts = sample.Watts.Value;
 
-        if (_energyWindowFrames < MinimumFrameSamples || sample.NowMs - _energyWindowStartedAt < 1000) return;
+        if (_energyWindowFrames < MinimumFrameSamples || sample.NowMs - _energyWindowStartedAt < 20000) return;
         string windowId = $"auto-{_energyWindowStartedAt}-{++_energyWindowNumber}";
         RecordFrameEnergyWindow(sample, tier, windowId, _energyWindowFrames,
             (sample.NowMs - _energyWindowStartedAt) / 1000.0, _energyWindowWh, targetFps, true);
@@ -305,25 +309,8 @@ internal sealed class Efficiency
         currentWhPerUnit = 0;
         lowerWhPerUnit = 0;
         if (string.IsNullOrWhiteSpace(sample.Activity.AppId) || (int)tier <= (int)LoadTier.Idle) return false;
-        string prefix = MakeWorkloadPrefix(sample);
-        var byTier = new Dictionary<LoadTier, CompletionAggregate>();
-        foreach (var entry in _completions)
-        {
-            if (!entry.Key.StartsWith(prefix, StringComparison.Ordinal)) continue;
-            int tierSeparator = entry.Key.LastIndexOf('|');
-            if (tierSeparator < prefix.Length ||
-                !int.TryParse(entry.Key.AsSpan(tierSeparator + 1), out int tierValue) ||
-                tierValue < (int)LoadTier.Fixed || tierValue > (int)LoadTier.Graphics)
-                continue;
-            var measuredTier = (LoadTier)tierValue;
-            if (!byTier.TryGetValue(measuredTier, out var total)) byTier[measuredTier] = total = new CompletionAggregate();
-            total.Samples += entry.Value.Samples;
-            total.Units += entry.Value.Units;
-            total.WattHours += entry.Value.WattHours;
-        }
-
         string framePrefix = MakeFrameEnergyPrefix(sample);
-        var frameWindows = new Dictionary<string, Dictionary<LoadTier, FrameEnergyAggregate>>(StringComparer.Ordinal);
+        var framesByTier = new Dictionary<LoadTier, FrameEnergyAggregate>();
         foreach (var entry in _frameEnergy)
         {
             if (!entry.Key.StartsWith(framePrefix, StringComparison.Ordinal)) continue;
@@ -331,42 +318,35 @@ internal sealed class Efficiency
             if (tierSeparator <= framePrefix.Length ||
                 !int.TryParse(entry.Key.AsSpan(tierSeparator + 1), out int frameTier) ||
                 frameTier < (int)LoadTier.Fixed || frameTier > (int)LoadTier.Graphics) continue;
-            string window = entry.Key.Substring(framePrefix.Length, tierSeparator - framePrefix.Length);
-            if (!frameWindows.TryGetValue(window, out var tiers)) frameWindows[window] = tiers = new();
-            tiers[(LoadTier)frameTier] = entry.Value;
+            var measuredTier = (LoadTier)frameTier;
+            if (!framesByTier.TryGetValue(measuredTier, out var total))
+                framesByTier[measuredTier] = total = new FrameEnergyAggregate();
+            total.Samples += entry.Value.Samples;
+            total.Frames += entry.Value.Frames;
+            total.WattHours += entry.Value.WattHours;
         }
 
         LoadTier lowerTier = StepDown(tier);
         var current = new CompletionAggregate();
         var lower = new CompletionAggregate();
-        if (byTier.TryGetValue(tier, out var taskCurrent))
+        if (framesByTier.TryGetValue(tier, out var currentFrames))
         {
-            current.Samples += taskCurrent.Samples;
-            current.Units += taskCurrent.Units;
-            current.WattHours += taskCurrent.WattHours;
+            current.Samples = currentFrames.Samples;
+            current.Units = currentFrames.Frames;
+            current.WattHours = currentFrames.WattHours;
         }
-        if (byTier.TryGetValue(lowerTier, out var taskLower))
+        if (framesByTier.TryGetValue(lowerTier, out var lowerFrames))
         {
-            lower.Samples += taskLower.Samples;
-            lower.Units += taskLower.Units;
-            lower.WattHours += taskLower.WattHours;
-        }
-        foreach (var tiers in frameWindows.Values)
-        {
-            if (!tiers.TryGetValue(tier, out var currentWindow) || !tiers.TryGetValue(lowerTier, out var lowerWindow)) continue;
-            current.Samples += currentWindow.Samples;
-            current.Units += currentWindow.Frames;
-            current.WattHours += currentWindow.WattHours;
-            lower.Samples += lowerWindow.Samples;
-            lower.Units += lowerWindow.Frames;
-            lower.WattHours += lowerWindow.WattHours;
+            lower.Samples = lowerFrames.Samples;
+            lower.Units = lowerFrames.Frames;
+            lower.WattHours = lowerFrames.WattHours;
         }
         if (current.Samples < MinimumCompletionSamples || lower.Samples < MinimumCompletionSamples ||
             current.Units <= 0 || lower.Units <= 0) return false;
         currentWhPerUnit = current.WattHours / current.Units;
         lowerWhPerUnit = lower.WattHours / lower.Units;
         if (!double.IsFinite(currentWhPerUnit) || !double.IsFinite(lowerWhPerUnit) ||
-            currentWhPerUnit <= 0 || lowerWhPerUnit >= currentWhPerUnit)
+            currentWhPerUnit <= 0 || lowerWhPerUnit >= currentWhPerUnit * 0.92)
             return false;
         comparedSamples = Math.Min(current.Samples, lower.Samples);
         return true;
@@ -405,6 +385,58 @@ internal sealed class Efficiency
     private static string MakeFrameEnergyKey(PowerSample sample, LoadTier tier, string windowId) =>
         $"{MakeFrameEnergyPrefix(sample)}{Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(windowId))}|{(int)tier}";
 
+    private const string UserTask = "marked-task-v1";
+    private (PowerSample Sample, LoadTier Tier)? _task;
+    public string TaskStatus { get; private set; } = "未标记任务";
+
+    public void Mark(string command, PowerSample sample, LoadTier tier, bool learn)
+    {
+        if (command == "cancel")
+        {
+            _task = null;
+            TaskStatus = "已取消";
+            return;
+        }
+        if (!learn || sample == null || sample.Online || !sample.Open || !sample.Owned || sample.Battery <= 20 ||
+            sample.Activity.AppId.Length != 32 || sample.Activity.BackgroundCritical || sample.RemainingWh is not > 0 || tier == LoadTier.Fixed)
+            throw new InvalidOperationException();
+        if (command == "start" && _task == null)
+        {
+            _task = (sample, tier);
+            TaskStatus = "计量中 · " + tier;
+            return;
+        }
+        if (command != "complete" || _task is not { } start || start.Tier != tier || start.Sample.Activity.AppId != sample.Activity.AppId)
+            throw new InvalidOperationException();
+        double seconds = (sample.NowMs - start.Sample.NowMs) / 1000.0;
+        if (start.Sample.RemainingWh is not double initialWh) throw new InvalidOperationException();
+        double wh = initialWh - sample.RemainingWh.Value;
+        if (seconds < 30 || wh <= 0 || wh * 3600 / seconds > 150) throw new InvalidOperationException();
+        _task = null;
+        RecordTaskCompletion(start.Sample, tier, UserTask, 1, seconds, wh, true);
+        TaskStatus = $"上次任务 {tier} · {wh:F3} Wh · {seconds:F1} 秒";
+    }
+
+    public void CheckTask(PowerSample sample, LoadTier tier, bool learn)
+    {
+        if (_task is not { } start) return;
+        if (!learn || !sample.Owned || sample.Online || !sample.Open || sample.Battery <= 20 || sample.Activity.BackgroundCritical ||
+            tier != start.Tier || sample.Activity.AppId != start.Sample.Activity.AppId || sample.NowMs - start.Sample.NowMs > 3600000)
+        {
+            _task = null;
+            TaskStatus = "条件已改变，样本作废";
+        }
+    }
+
+    public bool PreferLower(PowerSample s, LoadTier tier)
+    {
+        var lower = StepDown(tier);
+        if (tier == lower || !_completions.TryGetValue(MakeKey(s, tier, UserTask), out var a) ||
+            !_completions.TryGetValue(MakeKey(s, lower, UserTask), out var b)) return false;
+        return a.Samples >= 3 && b.Samples >= 3 && a.Seconds > 0 && b.Seconds > 0 &&
+            b.Seconds / b.Units <= a.Seconds / a.Units * 1.05 && b.WattHours / b.Units < a.WattHours / a.Units * 0.92;
+    }
+
     private void Load()
     {
         if (!File.Exists(_dataPath)) return;
@@ -428,11 +460,21 @@ internal sealed class Efficiency
 
     private void Save()
     {
-        string temporaryPath = _dataPath + ".tmp";
+        string temporaryPath = _dataPath + "." + Guid.NewGuid().ToString("N") + ".tmp";
         var data = new PersistedData(2, _completions, _frameEnergy);
-        File.WriteAllText(temporaryPath, JsonSerializer.Serialize(data));
-        File.Copy(temporaryPath, _dataPath, true);
-        File.Delete(temporaryPath);
+        try
+        {
+            File.WriteAllText(temporaryPath, JsonSerializer.Serialize(data));
+            for (int attempt = 0; ; attempt++)
+            {
+                try { File.Move(temporaryPath, _dataPath, true); break; }
+                catch (Exception ex) when (attempt < 3 && ex is IOException or UnauthorizedAccessException)
+                {
+                    Thread.Sleep(15 << attempt);
+                }
+            }
+        }
+        finally { File.Delete(temporaryPath); }
     }
 
     private static bool IsValid(int samples, double units, double wattHours, long updatedUtcTicks) =>

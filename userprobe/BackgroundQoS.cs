@@ -10,7 +10,7 @@ internal sealed class BackgroundQoS : IDisposable
     private const int PowerThrottling = 4;
     private const uint Version = 1;
     private const uint ExecutionSpeed = 1;
-    private readonly Dictionary<int, ProcessPowerState> _original = new();
+    private readonly Dictionary<int, TrackedPowerState> _original = new();
 
     public string Status { get; private set; } = "disabled";
 
@@ -29,11 +29,16 @@ internal sealed class BackgroundQoS : IDisposable
                 {
                     int pid = process.Id;
                     if (pid == foregroundPid || !IsCurrentUser(process)) continue;
+                    long startTicks = process.StartTime.ToFileTimeUtc();
                     current.Add(pid);
-                    if (_original.ContainsKey(pid)) continue;
-                    if (TryEnable(pid, out ProcessPowerState original))
+                    if (_original.TryGetValue(pid, out var tracked))
                     {
-                        _original[pid] = original;
+                        if (tracked.StartTicks == startTicks) continue;
+                        _original.Remove(pid);
+                    }
+                    if (TryEnable(pid, startTicks, out ProcessPowerState original))
+                    {
+                        _original[pid] = new TrackedPowerState(startTicks, original);
                         Report(pid, "EcoQoS enabled for background HYPHelper");
                     }
                 }
@@ -43,18 +48,18 @@ internal sealed class BackgroundQoS : IDisposable
         {
             foreach (int pid in _original.Keys.Where(pid => !allowed || !current.Contains(pid) || pid == foregroundPid).ToArray())
             {
-                if (TryRestore(pid, _original[pid])) Report(pid, "EcoQoS restored");
+                if (TryRestoreIfSameProcess(pid, _original[pid])) Report(pid, "EcoQoS restored");
                 _original.Remove(pid);
             }
         }
         Status = allowed ? $"enabled for {_original.Count} background HYPHelper process(es)" : "disabled, original process states restored";
     }
 
-    private static bool TryEnable(int pid, out ProcessPowerState original)
+    private static bool TryEnable(int pid, long expectedCreationTime, out ProcessPowerState original)
     {
         original = default;
         using SafeProcessHandle process = OpenProcess(ProcessQueryLimitedInformation | ProcessSetInformation, false, pid);
-        if (process.IsInvalid) return false;
+        if (process.IsInvalid || !HasCreationTime(process, expectedCreationTime)) return false;
         var state = new ProcessPowerState { Version = Version, ControlMask = ExecutionSpeed, StateMask = 0 };
         if (!GetProcessInformation(process, PowerThrottling, ref state, (uint)Marshal.SizeOf<ProcessPowerState>())) return false;
         original = state;
@@ -69,6 +74,18 @@ internal sealed class BackgroundQoS : IDisposable
         using SafeProcessHandle process = OpenProcess(ProcessQueryLimitedInformation | ProcessSetInformation, false, pid);
         return !process.IsInvalid && SetProcessInformation(process, PowerThrottling, ref state, (uint)Marshal.SizeOf<ProcessPowerState>());
     }
+
+    private static bool TryRestoreIfSameProcess(int pid, TrackedPowerState tracked)
+    {
+        using SafeProcessHandle process = OpenProcess(ProcessQueryLimitedInformation | ProcessSetInformation, false, pid);
+        ProcessPowerState original = tracked.Original;
+        return !process.IsInvalid && HasCreationTime(process, tracked.StartTicks) &&
+            SetProcessInformation(process, PowerThrottling, ref original, (uint)Marshal.SizeOf<ProcessPowerState>());
+    }
+
+    private static bool HasCreationTime(SafeProcessHandle process, long expected) =>
+        GetProcessTimes(process, out var creation, out _, out _, out _) &&
+        ((long)creation.High << 32 | creation.Low) == expected;
 
     private static bool IsCurrentUser(Process process)
     {
@@ -101,15 +118,18 @@ internal sealed class BackgroundQoS : IDisposable
     public void Dispose()
     {
         foreach (var item in _original.ToArray())
-            if (TryRestore(item.Key, item.Value)) Report(item.Key, "EcoQoS restored at probe exit");
+            if (TryRestoreIfSameProcess(item.Key, item.Value)) Report(item.Key, "EcoQoS restored at probe exit");
         _original.Clear();
         Status = "disposed";
     }
 
     [StructLayout(LayoutKind.Sequential)] private struct ProcessPowerState { public uint Version, ControlMask, StateMask; }
+    [StructLayout(LayoutKind.Sequential)] private struct FileTime { public uint Low, High; }
+    private readonly record struct TrackedPowerState(long StartTicks, ProcessPowerState Original);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern SafeProcessHandle OpenProcess(int access, bool inherit, int pid);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GetProcessInformation(SafeProcessHandle process, int type, ref ProcessPowerState state, uint size);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern bool SetProcessInformation(SafeProcessHandle process, int type, ref ProcessPowerState state, uint size);
+    [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GetProcessTimes(SafeProcessHandle process, out FileTime creation, out FileTime exit, out FileTime kernel, out FileTime user);
     [DllImport("advapi32.dll", SetLastError = true)] private static extern bool OpenProcessToken(SafeProcessHandle process, uint access, out IntPtr token);
     [DllImport("kernel32.dll")] private static extern bool CloseHandle(IntPtr handle);
 }

@@ -7,11 +7,11 @@
     <RollForward>Major</RollForward>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>false</SelfContained>
+    <Nullable>annotations</Nullable>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../src/BatteryPolicy.cs" />
-    <Compile Include="../src/Config.cs" />
-    <Compile Include="../src/PanelBrightness.cs" />
+    <Compile Include="../src/*.cs" Exclude="../src/Program.cs;../src/ServiceHost.cs" />
+    <Compile Include="../modules/Efficiency.cs;../modules/Endurance.cs" />
     <PackageReference Include="System.Management" Version="7.0.0" />
   </ItemGroup>
 </Project>
