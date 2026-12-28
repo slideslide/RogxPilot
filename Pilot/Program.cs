@@ -47,10 +47,10 @@ internal static class Program
                 }
                 using var bmp = Snapshot(form);
                 bmp.Save(Path.Combine(args[1], mode + ".png"));
-                var tabs = form.Controls.OfType<TabControl>().Single();
+                var tabs = (CenterForm)form;
                 for (int i = 1; i < tabs.TabCount; i++)
                 {
-                    tabs.SelectedIndex = i;
+                    tabs.SelectPage(i);
                     using var panel = Snapshot(form);
                     panel.Save(Path.Combine(args[1], mode + i + ".png"));
                 }
@@ -156,8 +156,8 @@ internal static class PilotState
 
 internal static class Style
 {
-    public static readonly Color Bg = Color.FromArgb(12, 12, 14), Card = Color.FromArgb(29, 30, 33),
-        Fg = Color.FromArgb(235, 239, 246), Dim = Color.FromArgb(162, 176, 194), Blue = Color.FromArgb(228, 230, 236);
+    public static readonly Color Bg = Color.Black, Card = Color.FromArgb(14, 14, 16),
+        Fg = Color.FromArgb(244, 244, 247), Dim = Color.FromArgb(164, 166, 173);
     public static Label Label(string s, int size = 10, bool bold = false, Color? color = null) => new()
     {
         Text = s, AutoSize = true, ForeColor = color ?? Fg,
@@ -165,9 +165,11 @@ internal static class Style
     };
     public static Button Button(string s, Action click)
     {
-        var b = new Button { Text = s, AutoSize = true, BackColor = Card, ForeColor = Fg, FlatStyle = FlatStyle.Flat,
-            Font = new Font("Microsoft YaHei UI", 9), Padding = new Padding(8, 4, 8, 4), Margin = new Padding(4) };
-        b.FlatAppearance.BorderColor = Color.FromArgb(62, 72, 88);
+        var b = new ActionButton
+        {
+            Text = s, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Padding = new Padding(9, 5, 9, 5), Margin = new Padding(3), MinimumSize = new Size(54, 32)
+        };
         b.Click += (_, _) => click();
         return b;
     }
@@ -195,7 +197,7 @@ internal sealed class TrayApp : ApplicationContext
 
     public TrayApp(bool compare)
     {
-        var menu = new ContextMenuStrip();
+        var menu = Eclipse.Menu();
         _icon = new NotifyIcon { Text = "ROGX Pilot", Icon = TrayIcon(), Visible = true, ContextMenuStrip = menu };
         menu.Items.Add("快捷控制", null, (_, _) => Open(true));
         menu.Items.Add("控制中心", null, (_, _) => Open(false));
@@ -229,17 +231,25 @@ internal sealed class TrayApp : ApplicationContext
     }
 
     [DllImport("user32.dll")] private static extern bool DestroyIcon(IntPtr icon);
-    private static Icon TrayIcon()
+    internal static Icon TrayIcon()
     {
         using var bitmap = new Bitmap(32,32);
         using var graphics = Graphics.FromImage(bitmap);
         graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
         graphics.FillEllipse(Brushes.Black,0,0,32,32);
-        foreach (int x in new[] { 3,11 }) graphics.FillPolygon(Brushes.White,new Point[] { new(x,23), new(x+10,8),new(x+15,8),new(x+5,23) });
-        graphics.FillPolygon(Brushes.White,new Point[] { new(20,23),new(24,17),new(28,23) });
+        DrawMark(graphics, bitmap.Width);
         var handle = bitmap.GetHicon();
         try { using var icon = Icon.FromHandle(handle); return (Icon)icon.Clone(); }
         finally { DestroyIcon(handle); }
+    }
+
+    internal static void DrawMark(Graphics graphics, int size)
+    {
+        graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        graphics.ScaleTransform(size / 32f, size / 32f);
+        foreach (int x in new[] { 3, 11 })
+            graphics.FillPolygon(Brushes.White, new Point[] { new(x, 23), new(x + 10, 8), new(x + 15, 8), new(x + 5, 23) });
+        graphics.FillPolygon(Brushes.White, new Point[] { new(20, 23), new(24, 17), new(28, 23) });
     }
 
     private async void BeginComparison(object? sender, EventArgs args)

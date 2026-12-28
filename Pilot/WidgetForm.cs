@@ -13,7 +13,7 @@ internal sealed class WidgetForm : Form
     private bool _silk, _hover, _through, _moved;
     private int _zoom = 100, _focus;
     private Point? _drag;
-    private readonly ContextMenuStrip _preferences = new();
+    private readonly ContextMenuStrip _preferences = Eclipse.Menu();
     private readonly Action? _openCenter;
     private readonly Dictionary<string, Bitmap> _assets = new();
     private Bitmap? _art;
@@ -45,7 +45,7 @@ internal sealed class WidgetForm : Form
         AutoScaleMode = AutoScaleMode.None;
         StartPosition = FormStartPosition.Manual;
         SetLayout(_layout);
-        var menu = new ContextMenuStrip();
+        var menu = Eclipse.Menu();
         foreach (var name in new[] { "极简", "标准", "详细" }) menu.Items.Add(name, null, (_, _) => SetLayout(name));
         menu.Items.Add("月蚀 · 35%", null, (_, _) => SetTheme(false));
         menu.Items.Add("光弦 · 38%", null, (_, _) => SetTheme(true));
