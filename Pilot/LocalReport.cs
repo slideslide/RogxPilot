@@ -22,6 +22,7 @@ internal static class LocalReport
     // Whitelist numeric values and known enums. Neither the full snapshot nor free-form logs belong in an export.
     internal static byte[] Create()
     {
+        var (slow, fast) = Readings.FirmwareLimits;
         var report = new
         {
             Schema = 1, Preview = PilotState.PreviewMode, GeneratedUtc = DateTimeOffset.UtcNow,
@@ -32,6 +33,7 @@ internal static class LocalReport
             Connected = Readings.Connected, LastSampleUtc = PilotState.LastGoodSampleUtc, Revision = Readings.Value("Revision"),
             Supply = Readings.Supply, ChargePercent = Readings.Battery, DischargeW = Readings.Watts,
             CoreW = Readings.Value("Sensors.CoreWatts"), FastPptW = Readings.Value("Sensors.PackageWatts"),
+            SlowLimitW = slow, FastLimitW = fast,
             Cc6Percent = Readings.Value("Sensors.Cc6"), GfxTempC = Readings.Value("Sensors.GfxTempC"),
             TctlC = Readings.Value("Sensors.Temp"), TableRevision = Readings.Value("Sensors.TableRevision"),
             ComputePercent = Readings.Value("ComputeBusyPercent"), VideoPercent = Readings.Value("VideoBusyPercent"),

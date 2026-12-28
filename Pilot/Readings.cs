@@ -54,11 +54,13 @@ internal static class Readings
         get
         {
             if (!External) return "";
+            if (Node("Energy") == null) return Missing("Energy");
             double? charge = Value("Energy.ChargeWatts"), draw = Value("Energy.Watts");
             if (!ValidDirection || charge is < 0 or > 250 || draw is < 0 or > 250 || charge > 0 && draw > 0)
-                return "    ·    电池方向待确认";
-            if (charge > 0) return $"    ·    正在充电 {charge:0.0} W";
-            return draw > 0 ? $"    ·    电池辅助供电 {draw:0.0} W" : "";
+                return "电池方向待确认";
+            if (charge > 0) return $"正在充电 {charge:0.0} W";
+            if (draw > 0) return $"电池辅助供电 {draw:0.0} W";
+            return Value("Energy.RawRateMw") == 0 ? "未充放电" : "等待电池更新";
         }
     }
     internal static string Percent => Battery is float charge ? $"{charge:0}%" : "电量待测";
@@ -216,6 +218,36 @@ internal static class Readings
             foreach (string tier in new[] { "Fixed", "Idle", "Light", "Work", "Compute", "Graphics" })
                 status = status.Replace(tier, Tier(tier), StringComparison.Ordinal);
             return status;
+        }
+    }
+
+    internal static (double? Slow, double? Fast) FirmwareLimits
+    {
+        get
+        {
+            if (PilotState.Get("Sensors.Source") != "ZenStates.PowerTable" ||
+                PilotState.Get("Sensors.Quality") is not ("valid" or "partial")) return default;
+            static double? InWatts(string name) => PilotState.Get("Sensors.Units." + name) == "W" &&
+                Value("Sensors." + name) is double w && w is >= 1 and <= 300 ? w : null;
+            return (InWatts("SlowLimitW"), InWatts("FastLimitW"));
+        }
+    }
+
+    // The ASUS request, the sampled SMU limits and the battery control check have different clocks.
+    internal static string LimitReadout
+    {
+        get
+        {
+            var (slow, fast) = FirmwareLimits;
+            string limits;
+            if (Node("Sensors") == null) limits = Missing("Sensors");
+            else if (slow == null && fast == null) limits = "等待固件上限读数";
+            else
+            {
+                static string Format(double? value) => value is double w ? $"{w:0.#} W" : "—";
+                limits = $"慢 {Format(slow)} · 快 {Format(fast)} · {Age("Sensors.SampledUtc")}";
+            }
+            return BatteryMode ? limits + Environment.NewLine + PptStatus : limits;
         }
     }
 

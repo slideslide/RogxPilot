@@ -321,6 +321,30 @@ internal static class Inspect
             PilotState.Data.Remove("History");
             PilotState.Notify("");
             Snap(form, "ac");
+            PilotState.Data["ActiveScenario"] = "Home_AC_Closed";
+            PilotState.Data["LidOpen"] = false;
+            PilotState.Data["AppliedPpt"] = "35/45/55W";
+            PilotState.Data["TargetEpp"] = 50;
+            PilotState.Data["AppliedCoreOffsets"] = null;
+            PilotState.Data["AppliedCo"] = -30;
+            PilotState.Data["AppliedCoStatus"] = "OK";
+            PilotState.Data["Sensors"]!["SlowLimitW"] = 15;
+            PilotState.Data["Sensors"]!["FastLimitW"] = 15;
+            PilotState.Notify("");
+            Field<Button>(form, "_detailsButton").PerformClick();
+            Pump(form);
+            string Reading(string name) => Visible(form).OfType<Label>().Single(c => c.AccessibleName == name).Text;
+            Check(Reading("电池状态").Contains("18.1 W") && Reading("充电策略").Contains("80%"), "AC details use charging fields");
+            Check(Reading("已请求配置").Contains("35/45/55W") && Reading("固件上限").Contains("慢 15 W") &&
+                Reading("固件上限").Contains("快 15 W") && !Reading("固件上限").Contains("一致"), "independent AC limits");
+            Check(Reading("CO 应用状态") == "-30 · 请求已接受" && !Reading("已请求配置").Contains("请求已接受"), "separate CO acknowledgement");
+            Check(Reading("风扇转速") == "CPU 1800 rpm · GPU 1900 rpm" && !Reading("温度").Contains("rpm"), "fan speeds on their own row");
+            InspectLayout(form, "ac-limits");
+            Snap(form, "ac-limits");
+            PilotState.InitializePreview();
+            Pump(form);
+            Check(Reading("整机放电").Contains("8.4 W") && Reading("续航估计").Contains("小时"), "battery details restore on unplug");
+            Key(form, Keys.Escape);
             PilotState.Data["PowerSource"] = "PD";
             PilotState.Data["Energy"]!["Watts"] = 1.2;
             PilotState.Data["Energy"]!["ChargeWatts"] = 0;
@@ -328,6 +352,13 @@ internal static class Inspect
             Check(Readings.ExternalFlow.Contains("辅助供电 1.2 W"), "PD supplement");
             PilotState.Notify("");
             Snap(form, "pd");
+            PilotState.Data["Energy"]!["Watts"] = null;
+            Check(Readings.ExternalFlow.Contains("等待"), "missing rate cannot imply idle");
+            PilotState.Data["Energy"]!["RawRateMw"] = 0;
+            Check(Readings.ExternalFlow == "未充放电", "idle battery on external power");
+            PilotState.Data.Remove("Energy");
+            PilotState.Data["EnergyState"] = "Stale";
+            Check(Readings.ExternalFlow.Contains("过期"), "stale battery on external power");
         }
         PilotState.InitializePreview();
         PilotState.Data["MinutesLeft"] = 147;
@@ -588,6 +619,17 @@ internal static class Inspect
         meter["Quality"] = "valid";
         var source = data["Sensors"]!;
         Check(Readings.Domain("Gpu").Contains("映射冲突") && Readings.Domain("Soc").Contains("尚未确认"), "ambiguous domains");
+        Check(Readings.FirmwareLimits == (15, 22), "firmware limits from table");
+        source["SlowLimitW"] = 0;
+        Check(Readings.FirmwareLimits == (null, 22) && !Readings.LimitReadout.Contains("慢 0 W"), "invalid slow does not mask fast");
+        source["SlowLimitW"] = 15;
+        source["Units"]!["FastLimitW"] = "mW";
+        Check(Readings.FirmwareLimits == (15, null), "no implicit unit conversion");
+        source["Units"]!["FastLimitW"] = "W";
+        source["Quality"] = "denied";
+        Check(Readings.FirmwareLimits == (null, null), "refuse invalid table");
+        source["Quality"] = "partial";
+        Check(Readings.FirmwareLimits == (15, 22), "limits survive missing temperature");
         source["GpuWatts"] = 0;
         Check(!Readings.Domain("Gpu").Contains(" W"), "unverified zero cannot become power");
         source["GpuQuality"] = "valid";
@@ -652,7 +694,9 @@ internal static class Inspect
         data["History"]![0]!["Tier"] = "do-not-export";
         byte[] bytes = LocalReport.Create();
         Check(bytes.Length < 65536 && !System.Text.Encoding.UTF8.GetString(bytes).Contains("do-not-export"), "white list report");
-        Check(JsonNode.Parse(bytes)!["Trend"]!.AsArray().Count == 28, "trend count");
+        var exported = JsonNode.Parse(bytes)!;
+        Check(exported["Trend"]!.AsArray().Count == 28, "trend count");
+        Check(exported["SlowLimitW"]!.GetValue<double>() == 15 && exported["FastLimitW"]!.GetValue<double>() == 22, "limits in diagnostic export");
         File.WriteAllBytes(Path.Combine(path, "synthetic-report.json"), bytes);
         PilotState.InitializePreview();
     }
@@ -678,6 +722,10 @@ internal static class Inspect
         Write(data.ToJsonString());
         Check(!Readings.Connected, "future");
         data["UpdatedAt"] = now.ToString("O");
+        data["Sensors"]!["SampledUtc"] = now.AddSeconds(-25).ToString("O");
+        Write(data.ToJsonString());
+        Check(Readings.FirmwareLimits == (null, null) && Readings.LimitReadout.Contains("过期"), "no stale firmware limits");
+        data["Sensors"]!["SampledUtc"] = now.ToString("O");
         data["Energy"]!["SampledUtc"] = now.AddSeconds(-25).ToString("O");
         Write(data.ToJsonString());
         Check(Readings.Connected && Readings.Watts == null && Readings.Node("Sensors") != null && Readings.Value("MinutesLeft") == null, "source degrade");
@@ -782,6 +830,69 @@ internal static class Inspect
         PilotState.InitializePreview();
     }
     [DllImport("user32.dll")] private static extern uint GetGuiResources(IntPtr process, uint flag);
+    private static void Lifecycle()
+    {
+        using var app = new TrayApp(false);
+        using var process = Process.GetCurrentProcess();
+        using var log = new StreamWriter(Path.Combine(path, "lifecycle.csv")) { AutoFlush = true };
+        var clock = Stopwatch.StartNew();
+        log.WriteLine("state,wall_ms,cpu_ms,handles,gdi,user,workingSet,private,managed,timer,windows,gc0,gc1,gc2");
+        var timer = Field<System.Windows.Forms.Timer>(app, "_timer");
+        Check(!Field<NotifyIcon>(app, "_icon").Visible, "preview stays outside the shell");
+        void Record(string state)
+        {
+            Application.DoEvents();
+            process.Refresh();
+            log.WriteLine(FormattableString.Invariant($"{state},{clock.ElapsedMilliseconds},{process.TotalProcessorTime.TotalMilliseconds:F1},{process.HandleCount},{GetGuiResources(process.Handle, 0)},{GetGuiResources(process.Handle, 1)},{process.WorkingSet64},{process.PrivateMemorySize64},{GC.GetTotalMemory(false)},{timer.Enabled},{Application.OpenForms.Count},{GC.CollectionCount(0)},{GC.CollectionCount(1)},{GC.CollectionCount(2)}"));
+        }
+        void Exercise(bool quick)
+        {
+            var form = (CenterForm)Call(app, "GetPanel", quick)!;
+            form.SimulateScale(UiScale.PreviewFactor);
+            form.Opacity = 0;
+            form.ShowInTaskbar = false;
+            form.StartPosition = FormStartPosition.Manual;
+            form.Location = new Point(-20000, -20000);
+            Call(app, "Open", quick);
+            Pump(form);
+            string name = quick ? "quick" : "center";
+            Check(!form.ShowInTaskbar && form.Visible && form.Opacity == 0, name + " isolated");
+            Record(name);
+            if (quick)
+            {
+                Call(form, "OnDeactivate", EventArgs.Empty);
+                Pump(form);
+                Check(!form.Visible && !timer.Enabled, "deactivation stops updates");
+                Record("hidden");
+                Call(app, "Open", true);
+                Check(form.Visible && ReferenceEquals(form, Field<CenterForm>(app, "_quick")), "reuse on reopen");
+            }
+            else
+            {
+                for (int page = 1; page < 5; page++) { form.SelectPage(page); Pump(form); }
+                Record("history");
+            }
+            form.Close();
+            Application.DoEvents();
+            Check(form.IsDisposed && !timer.Enabled, name + " closed and timer stopped");
+            Check(Field<CenterForm?>(app, quick ? "_quick" : "_center") == null, name + " released by tray");
+            Record(name + "_closed");
+        }
+        Record("start");
+        Exercise(true);
+        Exercise(false);
+        // Pump for a fixed observation window without forcing GC or trimming the working set.
+        using var observation = new System.Windows.Forms.Timer { Interval = 10000 };
+        observation.Tick += (_, _) => observation.Stop();
+        observation.Start();
+        while (observation.Enabled) { Application.DoEvents(); if (observation.Enabled) WaitMessage(); }
+        Record("idle");
+        Check(!timer.Enabled && Application.OpenForms.Count == 0, "no window or update timer left");
+        app.ExitThread();
+    }
+
+    [DllImport("user32.dll")] private static extern bool WaitMessage();
+
     private static void Stress()
     {
         using var proc = Process.GetCurrentProcess();
@@ -834,9 +945,9 @@ internal static class Inspect
     static int Main(string[] args)
     {
         if (args.Length is < 2 or > 3 || args[1] is not ("100" or "125" or "150" or "175" or "200" or "native") ||
-            args.Length == 3 && args[2] is not ("stress" or "menu"))
+            args.Length == 3 && args[2] is not ("stress" or "menu" or "lifecycle"))
         {
-            Console.Error.WriteLine("Inspect <new-directory> 100|125|150|175|200|native [stress|menu]");
+            Console.Error.WriteLine("Inspect <new-directory> 100|125|150|175|200|native [stress|menu|lifecycle]");
             return 2;
         }
         path = Path.GetFullPath(args[0]);
@@ -849,6 +960,7 @@ internal static class Inspect
         try
         {
             if (args.Length > 2 && args[2] == "stress") Stress();
+            else if (args.Length > 2 && args[2] == "lifecycle") Lifecycle();
             else if (args.Length > 2 && args[2] == "menu") { MenuTests(); ProtocolTests(); }
             else { TestWindow(true); TestWindow(false); Widget(); SourceTests(); DeliveryTests(); ProtocolTests(); MenuTests(); }
         }

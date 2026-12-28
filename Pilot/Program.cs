@@ -200,7 +200,10 @@ internal static class PilotState
             "SoftPlacement": false, "SceneBiases": {}
           },
           "Energy": { "Watts": 8.4, "RemainingWh": 50.3, "FullWh": 64.2, "ChargeWatts": 0 },
-          "Sensors": { "CoreWatts": 0.6, "PackageWatts": 5.0, "Temp": 41.3, "GfxMHz": 600 },
+          "Sensors": {
+            "Source": "ZenStates.PowerTable", "Quality": "valid", "Units": { "SlowLimitW": "W", "FastLimitW": "W" },
+            "SlowLimitW": 15, "FastLimitW": 22, "CoreWatts": 0.6, "PackageWatts": 5.0, "Temp": 41.3, "GfxMHz": 600
+          },
           "Diagnostics": {
             "Frames": { "Available": false, "Reason": "按需采集关闭" },
             "Learning": { "Completions": 4, "Windows": 0, "CurrentSamples": 2, "LowerSamples": 2,
@@ -562,7 +565,8 @@ internal sealed class TrayApp : ApplicationContext
             WatchPanel(panel);
             if (!panel && !widget)
             {
-                _timer.Interval = 8000;
+                if (Visible(_quick) || Visible(_center) || Visible(_widget)) _timer.Interval = 8000;
+                else _timer.Stop();
                 return;
             }
             int interval = panel ? 1000 : 8000;
@@ -654,18 +658,33 @@ internal sealed class TrayApp : ApplicationContext
             UpdateTimer();
         }, null);
     }
-    private void Open(bool quick)
+    private void WindowClosed(object? sender, FormClosedEventArgs args)
     {
-        PilotState.RefreshSync();
+        // WinForms can still report Visible during FormClosed. Drop the reference before deciding to poll.
+        if (ReferenceEquals(sender, _quick)) _quick = null;
+        if (ReferenceEquals(sender, _center)) _center = null;
+        if (ReferenceEquals(sender, _widget)) _widget = null;
+        UpdateTimer();
+    }
+
+    private CenterForm GetPanel(bool quick)
+    {
         ref var panel = ref (quick ? ref _quick : ref _center);
         if (panel == null || panel.IsDisposed)
         {
             panel = new CenterForm(quick);
-            panel.FormClosed += (_, _) => UpdateTimer();
+            panel.FormClosed += WindowClosed;
             panel.Resize += (_, _) => UpdateTimer();
             panel.VisibleChanged += (_, _) => UpdateTimer();
             panel.Activated += (_, _) => PilotState.RefreshSync();
         }
+        return panel;
+    }
+
+    private void Open(bool quick)
+    {
+        PilotState.RefreshSync();
+        var panel = GetPanel(quick);
         if (panel.WindowState == FormWindowState.Minimized) panel.WindowState = FormWindowState.Normal;
         panel.Show();
         if (!PilotState.PreviewMode) panel.Activate();
@@ -680,7 +699,7 @@ internal sealed class TrayApp : ApplicationContext
             {
                 CanRefresh = () => !_locked && _display.Lit && CanDraw(_widget)
             };
-            _widget.FormClosed += (_, _) => UpdateTimer();
+            _widget.FormClosed += WindowClosed;
         }
         if (!_widget.Visible)
         {

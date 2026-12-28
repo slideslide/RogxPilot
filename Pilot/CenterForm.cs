@@ -557,11 +557,11 @@ internal sealed class CenterForm : Form
         Group("电池", ("Battery", "供电与开合盖"), ("WholePower", "整机放电"),
             ("Forecast", "续航估计"), ("BatteryEnergy", "电池容量"), ("BatterySource", "电池采样"));
         Group("处理器", ("CpuPower", "16 核合计"), ("PackagePower", "APU FAST PPT"),
-            ("SocPower", "独立 SoC"), ("Temperature", "温度与风扇"), ("SensorSource", "固件采样"));
+            ("SocPower", "独立 SoC"), ("Temperature", "温度"), ("FanSpeed", "风扇转速"), ("SensorSource", "固件采样"));
         Group("图形与显示帧", ("GpuPower", "独立核显"), ("GpuLoad", "图形引擎"),
             ("FrameStatus", "帧采集"), ("FrameDecision", "帧反馈"));
         Group("功率调节", ("Owner", "控制权"), ("Mode", "控制模式"),
-            ("Profile", "已请求配置"), ("PptMatch", "限制值校验"));
+            ("Profile", "已请求配置"), ("PptMatch", "固件上限"), ("CoStatus", "CO 应用状态"));
         Group("场景", ("Scenario", "当前场景"), ("Tier", "负载档位"),
             ("Decision", "调度原因"), ("Boost", "限时释放"));
         Group("采样状态", ("Connection", "连接状态"), ("Updated", "状态时间"),
@@ -666,7 +666,7 @@ internal sealed class CenterForm : Form
         var current = Card("当前设备");
         AddLive(current, "Owner", "控制权");
         AddLive(current, "SceneActual", "当前请求");
-        AddLive(current, "PptMatch", "设备回读");
+        AddLive(current, "PptMatch", "固件上限");
         page.Controls.Add(detail);
         page.Controls.Add(preview);
         page.Controls.Add(current);
@@ -1234,7 +1234,7 @@ internal sealed class CenterForm : Form
         {
             ShowCurrentScene();
             Set("Owner", OwnerStatus);
-            Set("PptMatch", Readings.PptStatus);
+            Set("PptMatch", Readings.LimitReadout);
             RefreshSceneCaption();
         }
         else if (_selectedPage == 3) RefreshApplications(writable);
@@ -1277,8 +1277,10 @@ internal sealed class CenterForm : Form
         string location = scene.StartsWith("Home_") ? "在家" : scene.StartsWith("Away_") ? "外出" : "位置待确认";
         Set("OverviewScene", Readings.Connected ? $"{location}    /    {lid}" : "设备状态");
         Set("OverviewEstimate", !Readings.Connected ? PilotState.SnapshotStatus : Readings.BatteryMode ? Readings.Forecast + "    ·    " + Readings.Power : Readings.Percent + "    ·    " + Readings.Supply);
-        string charging = Readings.ExternalFlow;
-        Set("OverviewPower", !Readings.Connected ? LastSample() : Readings.External ? ChargeLimit + charging : Readings.Percent + "    ·    " + Readings.Supply + "    ·    " + (Node("Energy") == null ? Readings.Missing("Energy") : Readings.Age("Energy.SampledUtc")));
+        string energyAge = Node("Energy") == null ? Readings.Missing("Energy") : Readings.Age("Energy.SampledUtc");
+        Set("OverviewPower", !Readings.Connected ? LastSample() : Readings.External
+            ? $"{ChargeLimit}    ·    {Readings.ExternalFlow}"
+            : $"{Readings.Percent}    ·    {Readings.Supply}    ·    {energyAge}");
         var strongest = new[] { ("计算引擎", "ComputeBusyPercent"), ("视频引擎", "VideoBusyPercent"), ("3D 引擎", "GpuBusyPercent"), ("CPU", "CpuBusyPercent") }
             .Select(engine => (Name: engine.Item1, Value: Readings.Value(engine.Item2))).MaxBy(item => item.Value);
         string impact = strongest.Value is >= 10 ? $"{strongest.Name} {strongest.Value:0}%" : Readings.Tier(Get("LoadTier"));
@@ -1306,23 +1308,34 @@ internal sealed class CenterForm : Form
         ShowCurrentScene();
         Set("Owner", OwnerStatus);
         Set("Tier", TierName(Get("LoadTier", "未知")));
-        Set("Profile", $"PPT {Get("AppliedPpt", "待确认")} · EPP {Get("TargetEpp")} · CO {CoreConfig} · {Readings.CoStatus}");
+        Set("Profile", $"PPT {Get("AppliedPpt", "待确认")} · EPP {Get("TargetEpp")}");
+        Set("CoStatus", $"{CoreConfig} · {Readings.CoStatus}");
         Set("Input", $"{InputKindName(Get("InputKind"))} · {IdleTime}");
         Set("Battery", $"{Readings.Supply} · {Readings.Percent} · {lid}");
-        Set("WholePower", Readings.Power);
-        Set("Forecast", Readings.Forecast + (Readings.BatteryMode && GetInt("Options.TargetMinutes", 0) > 0
-            ? " · 目标 " + Readings.Duration(GetInt("Options.TargetMinutes", 0)) : ""));
+        if (Readings.External)
+        {
+            Set("WholePower", Readings.ExternalFlow, caption: "电池状态");
+            Set("Forecast", ChargeLimit, caption: "充电策略");
+        }
+        else
+        {
+            Set("WholePower", Readings.Power, caption: "整机放电");
+            int minutes = GetInt("Options.TargetMinutes", 0);
+            string target = Readings.BatteryMode && minutes > 0 ? " · 目标 " + Readings.Duration(minutes) : "";
+            Set("Forecast", Readings.Forecast + target, caption: "续航估计");
+        }
         Set("BatteryEnergy", Node("Energy") != null ? $"{Num("Energy.RemainingWh", "Wh")} / {Num("Energy.FullWh", "Wh")}" : Readings.Missing("Energy"));
         Set("BatterySource", Node("Energy") == null ? Readings.Missing("Energy") : "系统电池 · " + Readings.Age("Energy.SampledUtc"));
         Set("SensorSource", Node("Sensors") == null ? Readings.Missing("Sensors") : "SMU · " + Readings.Age("Sensors.SampledUtc"));
-        Set("PptMatch", Readings.PptStatus);
+        Set("PptMatch", Readings.LimitReadout);
         Set("CpuPower", Num("Sensors.CoreWatts", "W", "0.000"));
         Set("PackagePower", Num("Sensors.PackageWatts", "W"));
         Set("SocPower", Readings.Domain("Soc"), Style.Dim);
         Set("GpuPower", Readings.Domain("Gpu"), Style.Dim);
         Set("GpuLoad", $"3D {Num("GpuBusyPercent", "%", "0.##")} · 计算 {Num("ComputeBusyPercent", "%", "0.##")} · 视频 {Num("VideoBusyPercent", "%", "0.##")} · {Num("Sensors.GfxMHz", "MHz", "0")}");
         string Fan(string key) => Readings.Value(key) is double rpm && rpm is >= 0 and <= 150 ? $"{rpm * 100:0} rpm" : "—";
-        Set("Temperature", $"CPU {TemperatureText(Get("CpuTempC"))} · Tctl {Num("Sensors.Temp", "°C")} · 核显 {Num("Sensors.GfxTempC", "°C")} · 风扇 {Fan("CpuFanRpm100")} / {Fan("GpuFanRpm100")}");
+        Set("Temperature", $"CPU {TemperatureText(Get("CpuTempC"))} · Tctl {Num("Sensors.Temp", "°C")} · 核显 {Num("Sensors.GfxTempC", "°C")}");
+        Set("FanSpeed", $"CPU {Fan("CpuFanRpm100")} · GPU {Fan("GpuFanRpm100")}");
         Set("FrameStatus", FrameSummary(Node("Diagnostics.Frames")));
         Set("FrameDecision", FrameDecisionSummary(Node("Diagnostics.Efficiency")));
         Set("Boost", GetBoostText());
@@ -1406,7 +1419,7 @@ internal sealed class CenterForm : Form
         if (_rollbackAsk != null) _rollbackAsk.Enabled = writable;
         if (!writable && _rollbackConfirm != null) _rollbackConfirm.Visible = false;
         Set("HistorySummary", HistorySummaryText());
-        Set("CoStatus", $"CO {CoreConfig} · {Readings.CoStatus}");
+        Set("CoStatus", $"{CoreConfig} · {Readings.CoStatus}");
         Set("Telemetry", TelemetrySummary(Get("Telemetry", "")));
         Set("Ccd", CoreProfileSummary(Node("Diagnostics.CoreProfile")));
         Set("Thermal", $"温控保护 {OptionalBooleanText("Diagnostics.ThermalHold")} · CPU {TemperatureText(Get("CpuTempC"))} · 平板模式 {OptionalBooleanText("TabletMode")}");
@@ -1428,11 +1441,16 @@ internal sealed class CenterForm : Form
         _historyGraph.SetHistory(Node("History"));
     }
 
-    private void Set(string key, string text, Color? color = null)
+    private void Set(string key, string text, Color? color = null, string? caption = null)
     {
         foreach (var item in _readings)
         {
             if (item.Key != key || item.View.IsDisposed || !_body.Controls[_selectedPage].Contains(item.View)) continue;
+            if (caption != null && item.View.AccessibleName != caption)
+            {
+                item.View.AccessibleName = caption;
+                item.View.Invalidate();
+            }
             item.View.Text = text;
             item.View.AccessibleDescription = text;
             if (color.HasValue) item.View.ForeColor = color.Value;
