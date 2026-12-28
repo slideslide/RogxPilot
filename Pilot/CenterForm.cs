@@ -695,7 +695,8 @@ internal sealed class CenterForm : Form
         if (!page.Visible || page.ClientSize.Width <= page.Padding.Horizontal) return;
         int width = page.ClientSize.Width - page.Padding.Horizontal;
         page.SuspendLayout();
-        foreach (FlowLayoutPanel card in page.Controls)
+        // The quick overview also hosts a standalone back button.
+        foreach (var card in page.Controls.OfType<FlowLayoutPanel>())
         {
             card.SuspendLayout();
             card.MinimumSize = new Size(width, 0);
