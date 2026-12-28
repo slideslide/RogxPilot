@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net7.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RollForward>Major</RollForward>
+    <RuntimeIdentifier>win-x64</RuntimeIdentifier>
+    <SelfContained>false</SelfContained>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../src/BatteryPolicy.cs" />
+    <Compile Include="../src/Config.cs" />
+    <Compile Include="../src/PanelBrightness.cs" />
+    <PackageReference Include="System.Management" Version="7.0.0" />
+  </ItemGroup>
+</Project>
