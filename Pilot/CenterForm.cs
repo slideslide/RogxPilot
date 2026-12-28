@@ -355,7 +355,12 @@ internal sealed class CenterForm : Form
         };
         Eclipse.DarkScroll(page);
         var hero = new Panel { Width = 360, Height = 372, BackColor = Color.Black, Margin = new Padding(0, 0, 0, 8) };
-        var disc = new OrbitDiscView { Size = new Size(190, 190), AccessibleName = "电量、预计续航和整机放电。按 Enter 查看详情" };
+        var disc = new OrbitDiscView
+        {
+            Size = new Size(190, 190), AccessibleName = "电量与功耗圆盘",
+            AccessibleDescription = "显示电量、预计续航和整机放电。按 Enter 查看详情",
+            AccessibleRole = AccessibleRole.Graphic, AccessibleDefaultActionDescription = "查看详情"
+        };
         _orbitDisc = disc;
         disc.Location = new Point((hero.Width - disc.Width) / 2, 64);
         disc.SetReadings(() => ReadingNumber("Battery"), () => ReadingNumber("WholePower"));
@@ -386,14 +391,16 @@ internal sealed class CenterForm : Form
             var button = new OrbitSymbolButton(glyphs[i], names[i])
             {
                 Size = new Size(64, 58), Margin = new Padding(8, 2, 8, 2),
-                AccessibleName = names[i] + "偏好", AccessibleRole = AccessibleRole.PushButton
+                AccessibleName = names[i] + "偏好", AccessibleRole = AccessibleRole.PushButton,
+                AccessibleDefaultActionDescription = "选择偏好"
             };
             button.Selected = i == selected;
+            button.AccessibleDescription = button.Selected ? "当前选中偏好" : "未选中";
             _quickTips.SetToolTip(button, names[i] + "偏好");
             button.Click += (_, _) =>
             {
                 foreach (var item in modeButtons) { item.Selected = item == button; item.Invalidate(); }
-                foreach (var item in modeButtons) item.AccessibleDescription = item == button ? "当前偏好" : null;
+                foreach (var item in modeButtons) item.AccessibleDescription = item == button ? "当前选中偏好" : "未选中";
                 Style.Send(new { Bias = biases[index] });
                 hint.Text = names[index] + "偏好";
             };
@@ -408,9 +415,24 @@ internal sealed class CenterForm : Form
             AutoSize = false, WrapContents = false, FlowDirection = FlowDirection.LeftToRight,
             BackColor = Color.Black, Size = new Size(176, 56), Location = new Point((hero.Width - 176) / 2, 8)
         };
-        var timerToggle = new OrbitSymbolButton(OrbitGlyph.Timer, "限时性能释放") { Size = new Size(52, 52), Margin = new Padding(8, 0, 8, 0) };
-        var settingsToggle = new OrbitSymbolButton(OrbitGlyph.Sliders, "展开设置") { Size = new Size(52, 52), Margin = new Padding(8, 0, 8, 0) };
-        var overviewButton = new OrbitSymbolButton(OrbitGlyph.Grid, "设备概览") { Size = new Size(52, 52), Margin = new Padding(8, 0, 8, 0) };
+        var timerToggle = new OrbitSymbolButton(OrbitGlyph.Timer, "限时性能释放")
+        {
+            Size = new Size(52, 52), Margin = new Padding(8, 0, 8, 0),
+            AccessibleName = "限时性能释放", AccessibleRole = AccessibleRole.PushButton,
+            AccessibleDescription = "已收起", AccessibleDefaultActionDescription = "展开或收起限时释放"
+        };
+        var settingsToggle = new OrbitSymbolButton(OrbitGlyph.Sliders, "展开设置")
+        {
+            Size = new Size(52, 52), Margin = new Padding(8, 0, 8, 0),
+            AccessibleName = "续航与显示设置", AccessibleRole = AccessibleRole.PushButton,
+            AccessibleDescription = "展开设置", AccessibleDefaultActionDescription = "展开或收起设置"
+        };
+        var overviewButton = new OrbitSymbolButton(OrbitGlyph.Grid, "设备概览")
+        {
+            Size = new Size(52, 52), Margin = new Padding(8, 0, 8, 0),
+            AccessibleName = "设备概览", AccessibleRole = AccessibleRole.PushButton,
+            AccessibleDefaultActionDescription = "打开设备概览"
+        };
         _quickTips.SetToolTip(disc, "查看电量、预计续航和整机放电功率");
         _quickTips.SetToolTip(timerToggle, "限时性能释放");
         _quickTips.SetToolTip(settingsToggle, "续航、显示和运行设置");

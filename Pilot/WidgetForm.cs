@@ -61,7 +61,79 @@ internal sealed class WidgetForm : Form
         PilotState.Changed += RefreshData;
     }
 
+    protected override AccessibleObject CreateAccessibilityInstance() => new WidgetAccessibleObject(this);
+
+    private sealed class WidgetAccessibleObject : ControlAccessibleObject
+    {
+        private readonly WidgetForm _owner;
+        public WidgetAccessibleObject(WidgetForm owner) : base(owner) => _owner = owner;
+        public override int GetChildCount() => _owner._panelOpen ? 9 : 5;
+
+        public override AccessibleObject? GetChild(int index) => index switch
+        {
+            >= 0 and <= 2 => new WidgetItemAccessibleObject(_owner, index),
+            3 => new WidgetItemAccessibleObject(_owner, 3),
+            4 => new WidgetItemAccessibleObject(_owner, 4),
+            >= 5 and <= 8 when _owner._panelOpen => new WidgetItemAccessibleObject(_owner, index),
+            _ => null
+        };
+    }
+
+    private sealed class WidgetItemAccessibleObject : AccessibleObject
+    {
+        private readonly WidgetForm owner;
+        private readonly int index;
+        public WidgetItemAccessibleObject(WidgetForm owner, int index) { this.owner = owner; this.index = index; }
+        private bool IsMode => index < 3;
+        private bool IsExpand => index == 3;
+        private bool IsDisc => index == 4;
+        private int Duration => new[] { 5, 15, 30, 60 }[index - 5];
+        private int SelectedMode => Math.Clamp(Math.Sign(PilotState.GetInt("Options.Bias")) + 1, 0, 2);
+        private RectangleF BoundsDip => IsMode ? owner.ModeBounds()[index] : IsExpand ? owner.ExpandBounds() :
+            IsDisc ? owner.DiscBounds() : owner.BoostBounds()[index - 5];
+
+        public override string? Name
+        {
+            get => IsMode ? Preferences[index] + "偏好" : IsExpand ? "快捷控制" : IsDisc ? "电量与功耗圆盘" : $"限时释放 {Duration} 分钟";
+            set { }
+        }
+        public override AccessibleRole Role => IsDisc ? AccessibleRole.Graphic : AccessibleRole.PushButton;
+        public override AccessibleObject? Parent => owner.AccessibilityObject;
+        public override string? DefaultAction => IsDisc ? "固定或取消固定读数" : IsExpand ? "展开或收起快捷控制" : IsMode ? "选择偏好" : "启用限时性能释放";
+        public override string? Description => IsMode ? index == SelectedMode ? "当前选中偏好" : "未选中" :
+            IsDisc ? "显示电量、预计续航和整机放电" : IsExpand ? "打开限时释放快捷控制" :
+            owner._boostMinutes == Duration ? "当前启用" : "按 Enter 启用此时长";
+        public override AccessibleStates State => (IsMode && index == SelectedMode ? AccessibleStates.Selected : AccessibleStates.None) |
+            (owner.ContainsFocus && owner._focus == index ? AccessibleStates.Focused : AccessibleStates.None);
+        public override Rectangle Bounds
+        {
+            get
+            {
+                RectangleF bounds = BoundsDip;
+                Point topLeft = owner.PointToScreen(new Point((int)Math.Floor(bounds.Left * owner.ScaleFactor), (int)Math.Floor(bounds.Top * owner.ScaleFactor)));
+                Point bottomRight = owner.PointToScreen(new Point((int)Math.Ceiling(bounds.Right * owner.ScaleFactor), (int)Math.Ceiling(bounds.Bottom * owner.ScaleFactor)));
+                return Rectangle.FromLTRB(topLeft.X, topLeft.Y, bottomRight.X, bottomRight.Y);
+            }
+        }
+        public override void DoDefaultAction()
+        {
+            if (IsMode) { owner.Choose(index); owner._focus = index; owner.Redraw(); }
+            else if (IsExpand) { owner._focus = 3; owner.TogglePanel(); }
+            else if (IsDisc) { owner._pinned = !owner._pinned; owner.Redraw(); }
+            else _ = owner.SendBoostAsync(owner._boostMinutes == Duration ? 0 : Duration);
+        }
+
+    }
+
     private void Choose(int index) => Style.Send(new { Bias = (index - 1) * 2 });
+    private void TogglePanel()
+    {
+        _panelOpen = !_panelOpen;
+        _focus = _panelOpen ? 5 : 3;
+        _hover = true;
+        SetLayout(_layout);
+        AccessibilityNotifyClients(AccessibleEvents.Reorder, -1);
+    }
     private async Task SendBoostAsync(int minutes)
     {
         string? error = await PilotState.Send(new { BoostMinutes = minutes });
@@ -74,7 +146,10 @@ internal sealed class WidgetForm : Form
     public void SetLayout(string layout)
     {
         _layout = layout;
-        int w = Small ? 374 : 736, h = Small ? 198 + (_panelOpen ? 82 : 0) : Detail ? 512 : 420;
+        int boostArea = _panelOpen
+            ? Math.Max(82, (int)Math.Ceiling(Math.Max(44, 44 * DeviceDpi / 96f / ScaleFactor)) + 26)
+            : 0;
+        int w = Small ? 374 : 736, h = Small ? 198 + boostArea : Detail ? 512 : 420;
         var area = Screen.FromPoint(IsHandleCreated ? Location : Cursor.Position).WorkingArea;
         int right = IsHandleCreated ? Right : area.Right - 24;
         ClientSize = new Size((int)Math.Round(w * ScaleFactor), (int)Math.Round(h * ScaleFactor));
@@ -117,10 +192,7 @@ internal sealed class WidgetForm : Form
         RectangleF expand = ExpandBounds();
         if (expand.Contains(x, y))
         {
-            _panelOpen = !_panelOpen;
-            _focus = _panelOpen ? 4 : 3;
-            _hover = true;
-            SetLayout(_layout);
+            TogglePanel();
             return;
         }
         RectangleF disc = DiscBounds();
@@ -153,19 +225,19 @@ internal sealed class WidgetForm : Form
         {
             if (_focus == 3)
             {
-                _panelOpen = !_panelOpen;
-                _focus = _panelOpen ? 4 : 3;
-                SetLayout(_layout);
+                TogglePanel();
             }
-            else if (_focus >= 4) _ = SendBoostAsync(new[] { 5, 15, 30, 60 }[_focus - 4]);
+            else if (_focus == 4) { _pinned = !_pinned; Redraw(); }
+            else if (_focus >= 5) _ = SendBoostAsync(new[] { 5, 15, 30, 60 }[_focus - 5]);
             else Choose(_focus);
             Redraw();
             return true;
         }
-        if (keys is Keys.Tab or Keys.Right or Keys.Left)
+        if (keys is Keys.Tab or (Keys.Shift | Keys.Tab) or Keys.Right or Keys.Left or Keys.Down or Keys.Up)
         {
-            int count = _panelOpen ? 8 : 4;
-            _focus = (_focus + (keys == Keys.Left ? count - 1 : 1)) % count;
+            int count = _panelOpen ? 9 : 5;
+            bool previous = keys is Keys.Left or Keys.Up or (Keys.Shift | Keys.Tab);
+            _focus = (_focus + (previous ? count - 1 : 1)) % count;
             Redraw();
             return true;
         }
@@ -208,17 +280,29 @@ internal sealed class WidgetForm : Form
         Paints++;
     }
     private RectangleF DiscBounds() => Small ? new RectangleF(119, 4, 136, 136) : new RectangleF(274, 20, 188, 188);
-    private RectangleF ExpandBounds() => Small ? new RectangleF(312, 8, 50, 50) : new RectangleF(640, 12, 52, 52);
-    private RectangleF[] ModeBounds() => Small
-        ? new[] { new RectangleF(103, 142, 52, 52), new RectangleF(161, 142, 52, 52), new RectangleF(219, 142, 52, 52) }
-        : new[] { new RectangleF(276, 226, 52, 52), new RectangleF(342, 226, 52, 52), new RectangleF(408, 226, 52, 52) };
-    private RectangleF[] BoostBounds() => new[]
+    private RectangleF ExpandBounds()
     {
-        new RectangleF(Width / ScaleFactor / 2 - 104, Small ? 216 : 288, 44, 44),
-        new RectangleF(Width / ScaleFactor / 2 - 52, Small ? 216 : 288, 44, 44),
-        new RectangleF(Width / ScaleFactor / 2 + 8, Small ? 216 : 288, 44, 44),
-        new RectangleF(Width / ScaleFactor / 2 + 60, Small ? 216 : 288, 44, 44)
-    };
+        float minimumDip = 44 * DeviceDpi / 96f / ScaleFactor;
+        float size = Math.Max(Small ? 50 : 52, minimumDip);
+        return Small ? new RectangleF(337 - size / 2, 33 - size / 2, size, size) :
+            new RectangleF(666 - size / 2, 38 - size / 2, size, size);
+    }
+    private RectangleF[] ModeBounds() => Small
+        ? ModeBounds(187, 168)
+        : ModeBounds(368, 252);
+    private RectangleF[] ModeBounds(float center, float y)
+    {
+        float size = Math.Max(52, 44 * DeviceDpi / 96f / ScaleFactor);
+        float spacing = Math.Max(Small ? 58 : 66, size + 6);
+        return Enumerable.Range(0, 3).Select(i => new RectangleF(center + (i - 1) * spacing - size / 2, y - size / 2, size, size)).ToArray();
+    }
+    private RectangleF[] BoostBounds()
+    {
+        float size = Math.Max(44, 44 * DeviceDpi / 96f / ScaleFactor);
+        float spacing = size + 8;
+        float center = Width / ScaleFactor / 2;
+        return Enumerable.Range(0, 4).Select(i => new RectangleF(center + (i - 1.5f) * spacing - size / 2, Small ? 216 : 288, size, size)).ToArray();
+    }
 
     internal Bitmap Render(bool preview = false)
     {
@@ -258,7 +342,8 @@ internal sealed class WidgetForm : Form
             DrawMessage(g, Preferences[index], Small ? 164 : 347, Small ? 126 : 281);
         }
         else if (ContainsFocus && _focus == 3) DrawMessage(g, "快捷控制", Small ? 292 : 628, Small ? 58 : 64);
-        else if (ContainsFocus && _focus >= 4) DrawMessage(g, $"限时释放 {new[] { 5, 15, 30, 60 }[_focus - 4]} 分钟", Small ? 130 : 300, Small ? 204 : 278);
+        else if (ContainsFocus && _focus == 4) OrbitArt.FocusArc(g, disc, Color.FromArgb(150, 210, 226, 255));
+        else if (ContainsFocus && _focus >= 5) DrawMessage(g, $"限时释放 {new[] { 5, 15, 30, 60 }[_focus - 5]} 分钟", Small ? 130 : 300, Small ? 204 : 278);
         else if (_hover && expand.Contains(mouse.X / ScaleFactor, mouse.Y / ScaleFactor))
             DrawMessage(g, "快捷控制", Small ? 292 : 628, Small ? 58 : 64);
         if (_panelOpen) DrawBoost(g);
@@ -295,7 +380,7 @@ internal sealed class WidgetForm : Form
             g.DrawString(value, font, _boostMinutes == durations[i] ? Brushes.White : Brushes.Silver,
                 box.X + (box.Width - size.Width) / 2, box.Y + (box.Height - size.Height) / 2);
             if (_boostMinutes == durations[i]) OrbitArt.Dot(g, new PointF(box.Right - 5, box.Top + 5), 2, Ink);
-            if (ContainsFocus && _focus == i + 4) OrbitArt.FocusArc(g, box, Color.FromArgb(150, 210, 226, 255));
+            if (ContainsFocus && _focus == i + 5) OrbitArt.FocusArc(g, box, Color.FromArgb(150, 210, 226, 255));
         }
         if (_boostStatus.Length > 0) DrawMessage(g, _boostStatus, center - 85, Small ? 258 : 348);
         else if (_boostMinutes > 0) DrawMessage(g, $"限时释放 {_boostMinutes} 分钟", center - 70, Small ? 258 : 348);
