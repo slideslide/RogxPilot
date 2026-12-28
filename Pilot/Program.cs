@@ -168,7 +168,7 @@ internal static class Style
         var b = new ActionButton
         {
             Text = s, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            Padding = new Padding(9, 5, 9, 5), Margin = new Padding(3), MinimumSize = new Size(54, 32)
+            Padding = new Padding(9, 8, 9, 8), Margin = new Padding(3), MinimumSize = new Size(54, 44)
         };
         b.Click += (_, _) => click();
         return b;
@@ -198,27 +198,37 @@ internal sealed class TrayApp : ApplicationContext
     public TrayApp(bool compare)
     {
         var menu = Eclipse.Menu();
+        var glyphImages = new List<Bitmap>();
+        menu.Disposed += (_, _) => { foreach (var image in glyphImages) image.Dispose(); };
+        ToolStripMenuItem Entry(OrbitGlyph glyph, string caption, EventHandler action)
+        {
+            var image = new Bitmap(20, 20);
+            using (var graphics = Graphics.FromImage(image))
+                OrbitArt.Draw(graphics, glyph, new RectangleF(2, 2, 16, 16), Style.Dim);
+            glyphImages.Add(image);
+            return new ToolStripMenuItem(caption, image, action);
+        }
         _icon = new NotifyIcon { Text = "ROGX Pilot", Icon = TrayIcon(), Visible = true, ContextMenuStrip = menu };
-        menu.Items.Add("快捷控制", null, (_, _) => Open(true));
-        menu.Items.Add("控制中心", null, (_, _) => Open(false));
+        menu.Items.Add(Entry(OrbitGlyph.Sliders, "快捷控制", (_, _) => Open(true)));
+        menu.Items.Add(Entry(OrbitGlyph.Home, "控制中心", (_, _) => Open(false)));
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("显示 / 隐藏桌面组件", null, (_, _) => ToggleWidget());
-        menu.Items.Add("切换鼠标穿透", null, (_, _) => _widget?.ToggleClickThrough());
-        var layouts = new ToolStripMenuItem("组件布局");
+        menu.Items.Add(Entry(OrbitGlyph.Moon, "显示 / 隐藏桌面组件", (_, _) => ToggleWidget()));
+        menu.Items.Add(Entry(OrbitGlyph.Eye, "切换鼠标穿透", (_, _) => _widget?.ToggleClickThrough()));
+        var layouts = Entry(OrbitGlyph.Grid, "组件布局", (_, _) => { });
         foreach (var name in new[] { "极简", "标准", "详细" })
             layouts.DropDownItems.Add(name, null, (_, _) => { if (_widget == null) ToggleWidget(); _widget?.SetLayout(name); });
         menu.Items.Add(layouts);
-        menu.Items.Add("月蚀 · 35%", null, (_, _) => { if (_widget == null) ToggleWidget(); _widget?.SetTheme(false); });
-        menu.Items.Add("光弦 · 38%", null, (_, _) => { if (_widget == null) ToggleWidget(); _widget?.SetTheme(true); });
-        var tasks = new ToolStripMenuItem("计量同一应用的重复任务");
-        tasks.DropDownItems.Add("开始 · 离电，开启学习，固定手动档", null, (_, _) => Style.Send(new { Task = "start" }));
-        tasks.DropDownItems.Add("完成一次 · 至少 30 秒", null, (_, _) => Style.Send(new { Task = "complete" }));
-        tasks.DropDownItems.Add("放弃样本", null, (_, _) => Style.Send(new { Task = "cancel" }));
+        menu.Items.Add(Entry(OrbitGlyph.Moon, "月蚀 · 35%", (_, _) => { if (_widget == null) ToggleWidget(); _widget?.SetTheme(false); }));
+        menu.Items.Add(Entry(OrbitGlyph.Waves, "光弦 · 38%", (_, _) => { if (_widget == null) ToggleWidget(); _widget?.SetTheme(true); }));
+        var tasks = Entry(OrbitGlyph.Chart, "计量同一应用的重复任务", (_, _) => { });
+        tasks.DropDownItems.Add(Entry(OrbitGlyph.Play, "开始 · 离电，开启学习，固定手动档", (_, _) => Style.Send(new { Task = "start" })));
+        tasks.DropDownItems.Add(Entry(OrbitGlyph.Check, "完成一次 · 至少 30 秒", (_, _) => Style.Send(new { Task = "complete" })));
+        tasks.DropDownItems.Add(Entry(OrbitGlyph.Cancel, "放弃样本", (_, _) => Style.Send(new { Task = "cancel" })));
         var status = tasks.DropDownItems.Add("状态");
         status.Enabled = false;
         tasks.DropDownOpening += (_, _) => { PilotState.RefreshSync(); status.Text = PilotState.Get("Diagnostics.TaskStatus"); };
         menu.Items.Add(tasks);
-        menu.Items.Add("退出托盘", null, (_, _) => ExitThread());
+        menu.Items.Add(Entry(OrbitGlyph.Power, "退出托盘", (_, _) => ExitThread()));
         _icon.MouseClick += (_, e) => { if (e.Button == MouseButtons.Left) Open(true); };
         _timer.Tick += (_, _) =>
         {

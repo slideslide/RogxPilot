@@ -33,7 +33,7 @@ internal sealed class CenterForm : Form
         }
         public ChoiceButton()
         {
-            Height = 38;
+            Height = 44;
             Click += (_, _) =>
             {
                 var menu = Eclipse.Menu();
@@ -66,9 +66,11 @@ internal sealed class CenterForm : Form
     private readonly Dictionary<string, Button> _sceneButtons = new();
     private readonly Dictionary<int, Button> _biasButtons = new();
     private int _selectedPage;
+    private OrbitDiscView? _orbitDisc;
     internal int TabCount => _pages.Count;
     private readonly Dictionary<string, Label> _live = new(StringComparer.Ordinal);
     private readonly List<(string Key, Label View)> _readings = new();
+    private readonly ToolTip _quickTips = new() { ShowAlways = true, InitialDelay = 450, ReshowDelay = 100, AutoPopDelay = 5000 };
     private readonly ChoiceButton _tier = new() { Width = 145 };
     private readonly NumberField _minutes = new(0, 720, 5, 0);
     private readonly ChoiceButton _charge = new() { Width = 145 };
@@ -105,6 +107,7 @@ internal sealed class CenterForm : Form
         var icon = TrayApp.TrayIcon();
         Icon = icon;
         Disposed += (_, _) => icon.Dispose();
+        Disposed += (_, _) => _quickTips.Dispose();
         _appId.BackColor = Eclipse.Surface;
         _appId.ForeColor = Style.Fg;
         _appId.BorderStyle = BorderStyle.FixedSingle;
@@ -189,6 +192,12 @@ internal sealed class CenterForm : Form
         Controls.Add(footer);
         Controls.Add(_navigation);
         Controls.Add(header);
+        if (_quick)
+        {
+            header.Visible = false;
+            _navigation.Visible = false;
+            footer.Visible = false;
+        }
 
         if (_quick)
         {
@@ -208,7 +217,17 @@ internal sealed class CenterForm : Form
     private void AddTab(string title, Control content)
     {
         int index = TabCount;
-        var button = new NavButton(title);
+        OrbitGlyph glyph = title switch
+        {
+            "快捷控制" => OrbitGlyph.Sliders,
+            "概览" => OrbitGlyph.Home,
+            "运行控制" => OrbitGlyph.Power,
+            "场景配置" => OrbitGlyph.Sun,
+            "应用策略" => OrbitGlyph.Apps,
+            "历史与诊断" => OrbitGlyph.History,
+            _ => OrbitGlyph.More
+        };
+        var button = new NavButton(title, glyph);
         button.Click += (_, _) => SelectPage(index);
         _pages.Add(button);
         _navigation.Controls.Add(button);
@@ -229,19 +248,39 @@ internal sealed class CenterForm : Form
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
-        if (keyData == (Keys.Control | Keys.Tab) || keyData == (Keys.Control | Keys.Shift | Keys.Tab))
+        if (keyData == (Keys.Control | Keys.Tab) || keyData == (Keys.Control | Keys.Shift | Keys.Tab) ||
+            (_quick && (keyData == (Keys.Alt | Keys.Right) || keyData == (Keys.Alt | Keys.Left))))
         {
-            int direction = keyData.HasFlag(Keys.Shift) ? -1 : 1;
+            int direction = keyData.HasFlag(Keys.Shift) || keyData == (Keys.Alt | Keys.Left) ? -1 : 1;
             SelectPage((_selectedPage + direction + TabCount) % TabCount);
-            _pages[_selectedPage].Focus();
+            if (_quick) FirstFocusable(_body.Controls[_selectedPage])?.Focus();
+            else _pages[_selectedPage].Focus();
             return true;
         }
         return base.ProcessCmdKey(ref msg, keyData);
     }
 
+    private static Control? FirstFocusable(Control root)
+    {
+        if (root.Visible && root.Enabled && root.TabStop) return root;
+        foreach (Control child in root.Controls)
+            if (FirstFocusable(child) is { } target) return target;
+        return null;
+    }
+
     private Control BuildOverview()
     {
         var page = Page();
+        if (_quick)
+        {
+            var back = new OrbitSymbolButton(OrbitGlyph.Back, "返回快捷控制")
+            {
+                Size = new Size(52, 52), Margin = new Padding(4, 2, 4, 8)
+            };
+            _quickTips.SetToolTip(back, "返回快捷控制。也可按 Alt+Left");
+            back.Click += (_, _) => SelectPage(0);
+            page.Controls.Add(back);
+        }
         var state = Card("运行状态");
         AddLive(state, "Decision", "当前策略");
         AddLive(state, "Mode", "控制模式");
@@ -308,15 +347,94 @@ internal sealed class CenterForm : Form
 
     private Control BuildQuickControls()
     {
-        var page = Page();
-        page.Controls.Add(ModeCard());
+        var page = new FlowLayoutPanel
+        {
+            Dock = DockStyle.Fill, AutoScroll = true, FlowDirection = FlowDirection.TopDown,
+            WrapContents = false, Padding = new Padding(12, 8, 12, 12), BackColor = Color.Black,
+            AccessibleName = "ROGX Pilot 快捷控制"
+        };
+        Eclipse.DarkScroll(page);
+        var hero = new Panel { Width = 360, Height = 372, BackColor = Color.Black, Margin = new Padding(0, 0, 0, 8) };
+        var disc = new OrbitDiscView { Size = new Size(190, 190), AccessibleName = "电量、预计续航和整机放电。按 Enter 查看详情" };
+        _orbitDisc = disc;
+        disc.Location = new Point((hero.Width - disc.Width) / 2, 64);
+        disc.SetReadings(() => ReadingNumber("Battery"), () => ReadingNumber("WholePower"));
+        hero.Controls.Add(disc);
+        var hint = Style.Label("", 9, false, Style.Dim);
+        hint.AutoSize = false;
+        hint.TextAlign = ContentAlignment.MiddleCenter;
+        hint.SetBounds(12, 252, hero.Width - 24, 30);
+        void ShowDiscDetails() => hint.Text = $"{_live.GetValueOrDefault("Battery")?.Text} · {_live.GetValueOrDefault("Forecast")?.Text} · {_live.GetValueOrDefault("WholePower")?.Text}";
+        disc.Click += (_, _) => ShowDiscDetails();
+        disc.Enter += (_, _) => ShowDiscDetails();
+        hero.Controls.Add(hint);
 
-        var timed = Card("限时释放");
+        int selected = Math.Clamp(GetInt("Options.Bias", 0) + 1, 0, 2);
+        var modes = new FlowLayoutPanel
+        {
+            AutoSize = false, WrapContents = false, FlowDirection = FlowDirection.LeftToRight,
+            BackColor = Color.Black, Size = new Size(240, 64), Location = new Point((hero.Width - 240) / 2, 294),
+            AccessibleName = "性能与续航偏好"
+        };
+        OrbitGlyph[] glyphs = { OrbitGlyph.Leaf, OrbitGlyph.Waves, OrbitGlyph.Bolt };
+        string[] names = { "续航", "均衡", "性能" };
+        int[] biases = { -2, 0, 2 };
+        var modeButtons = new List<OrbitSymbolButton>();
+        for (int i = 0; i < glyphs.Length; i++)
+        {
+            int index = i;
+            var button = new OrbitSymbolButton(glyphs[i], names[i])
+            {
+                Size = new Size(64, 58), Margin = new Padding(8, 2, 8, 2),
+                AccessibleName = names[i] + "偏好", AccessibleRole = AccessibleRole.PushButton
+            };
+            button.Selected = i == selected;
+            _quickTips.SetToolTip(button, names[i] + "偏好");
+            button.Click += (_, _) =>
+            {
+                foreach (var item in modeButtons) { item.Selected = item == button; item.Invalidate(); }
+                foreach (var item in modeButtons) item.AccessibleDescription = item == button ? "当前偏好" : null;
+                Style.Send(new { Bias = biases[index] });
+                hint.Text = names[index] + "偏好";
+            };
+            button.Enter += (_, _) => hint.Text = names[index] + "偏好";
+            modeButtons.Add(button);
+            modes.Controls.Add(button);
+        }
+        hero.Controls.Add(modes);
+
+        var actions = new FlowLayoutPanel
+        {
+            AutoSize = false, WrapContents = false, FlowDirection = FlowDirection.LeftToRight,
+            BackColor = Color.Black, Size = new Size(176, 56), Location = new Point((hero.Width - 176) / 2, 8)
+        };
+        var timerToggle = new OrbitSymbolButton(OrbitGlyph.Timer, "限时性能释放") { Size = new Size(52, 52), Margin = new Padding(8, 0, 8, 0) };
+        var settingsToggle = new OrbitSymbolButton(OrbitGlyph.Sliders, "展开设置") { Size = new Size(52, 52), Margin = new Padding(8, 0, 8, 0) };
+        var overviewButton = new OrbitSymbolButton(OrbitGlyph.Grid, "设备概览") { Size = new Size(52, 52), Margin = new Padding(8, 0, 8, 0) };
+        _quickTips.SetToolTip(disc, "查看电量、预计续航和整机放电功率");
+        _quickTips.SetToolTip(timerToggle, "限时性能释放");
+        _quickTips.SetToolTip(settingsToggle, "续航、显示和运行设置");
+        _quickTips.SetToolTip(overviewButton, "设备概览");
+        timerToggle.Enter += (_, _) => hint.Text = "限时性能释放";
+        settingsToggle.Enter += (_, _) => hint.Text = "续航与显示设置";
+        overviewButton.Enter += (_, _) => hint.Text = "设备概览";
+        actions.Controls.AddRange(new Control[] { timerToggle, settingsToggle, overviewButton });
+        hero.Controls.Add(actions);
+
+        var timed = Card("限时性能释放");
         AddLive(timed, "Boost", "当前状态");
         timed.Controls.Add(BoostRow());
-        page.Controls.Add(timed);
+        timed.Visible = false;
+        timerToggle.Click += (_, _) =>
+        {
+            timed.Visible = !timed.Visible;
+            timerToggle.Selected = timed.Visible;
+            timerToggle.AccessibleDescription = timed.Visible ? "已展开" : "已收起";
+            timerToggle.Invalidate();
+        };
 
         var preferences = Card("续航与显示");
+        preferences.Controls.Add(ModeCard());
         preferences.Controls.Add(Row("目标时长", _minutes, Style.Label("分钟", 9, false, Style.Dim),
             Style.Button("保存", () => Style.Send(new { TargetMinutes = (int)_minutes.Value }))));
         preferences.Controls.Add(Row("充电上限", _charge,
@@ -324,7 +442,17 @@ internal sealed class CenterForm : Form
         preferences.Controls.Add(Row("刷新率", _refresh, Style.Button("保存", () => Style.Send(new { RefreshHz = RefreshRateValue() }))));
         preferences.Controls.Add(Row("目标帧率", _fps, Style.Label("FPS", 9, false, Style.Dim),
             Style.Button("保存", () => Style.Send(new { TargetFps = (int)_fps.Value }))));
-        page.Controls.Add(preferences);
+        preferences.Visible = false;
+        settingsToggle.Click += (_, _) =>
+        {
+            preferences.Visible = !preferences.Visible;
+            settingsToggle.Selected = preferences.Visible;
+            settingsToggle.AccessibleName = preferences.Visible ? "收起设置" : "展开设置";
+            settingsToggle.AccessibleDescription = preferences.Visible ? "已展开" : "已收起";
+            settingsToggle.Invalidate();
+            if (preferences.Visible) _tier.Focus();
+        };
+        overviewButton.Click += (_, _) => SelectPage(1);
 
         var system = Card("当前设备状态");
         AddLive(system, "Decision", "决策");
@@ -333,8 +461,20 @@ internal sealed class CenterForm : Form
         AddLive(system, "CpuPower", "CPU 核心功率");
         AddLive(system, "PackagePower", "APU 整包 FAST PPT");
         AddLive(system, "Temperature", "温度与风扇");
-        page.Controls.Add(system);
+        preferences.Controls.Add(system);
+        page.Controls.Add(hero);
+        page.Controls.Add(timed);
+        page.Controls.Add(preferences);
+        page.ClientSizeChanged += (_, _) => hero.Width = Math.Max(300, page.ClientSize.Width - page.Padding.Horizontal - SystemInformation.VerticalScrollBarWidth);
         return page;
+    }
+
+    private float? ReadingNumber(string key)
+    {
+        if (!_live.TryGetValue(key, out Label? label)) return null;
+        var match = System.Text.RegularExpressions.Regex.Match(label.Text, @"[-+]?(?:[0-9]+(?:[.,][0-9]*)?|[.,][0-9]+)");
+        return match.Success && float.TryParse(match.Value.Replace(',', '.'), System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out float value) ? value : null;
     }
 
     private Control BuildScenes()
@@ -457,6 +597,8 @@ internal sealed class CenterForm : Form
     private void AddLive(Panel card, string key, string title)
     {
         var value = Style.Label("等待状态", 10, false, Style.Fg);
+        value.AccessibleName = title;
+        value.AccessibleRole = AccessibleRole.StaticText;
         _readings.Add((key, value));
         card.Controls.Add(Row(title, value));
     }
@@ -604,7 +746,7 @@ internal sealed class CenterForm : Form
             Margin = new Padding(4)
         };
         toggle.AutoSize = false;
-        toggle.Size = new Size(86, 36);
+        toggle.Size = new Size(90, 44);
         toggle.TextAlign = ContentAlignment.MiddleCenter;
         toggle.Appearance = Appearance.Button;
         Eclipse.ButtonStyle(toggle);
@@ -757,6 +899,7 @@ internal sealed class CenterForm : Form
             _historyGraph.SetHistory(Node("History"));
         }
         Set("Footer", $"{owner}    ·    轮询间隔 {Get("PollMs")} ms", Style.Dim);
+        _orbitDisc?.Invalidate();
     }
 
     private void Set(string key, string text, Color? color = null)
@@ -765,11 +908,15 @@ internal sealed class CenterForm : Form
         {
             if (item.Key != key || item.View.IsDisposed) continue;
             item.View.Text = text;
+            item.View.AccessibleDescription = text;
+            _quickTips.SetToolTip(item.View, text);
             if (color.HasValue) item.View.ForeColor = color.Value;
         }
         if (_live.TryGetValue(key, out var label) && !label.IsDisposed)
         {
             label.Text = text;
+            label.AccessibleDescription = text;
+            _quickTips.SetToolTip(label, text);
             if (color.HasValue) label.ForeColor = color.Value;
         }
     }
@@ -883,6 +1030,50 @@ internal sealed class CenterForm : Form
 
     internal static string SummarizeForWidget(JsonNode? node) =>
         node is JsonArray history && history.Count > 0 ? $"{history.Count}/60 条电池快照" : "暂无电池历史";
+
+    private sealed class OrbitSymbolButton : ActionButton
+    {
+        private readonly OrbitGlyph _glyph;
+        internal bool Selected { get; set; }
+        internal OrbitSymbolButton(OrbitGlyph glyph, string label)
+        {
+            _glyph = glyph;
+            AccessibleName = label;
+            TabStop = true;
+        }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            float side = Math.Min(LogicalToDeviceUnits(24), Math.Min(ClientSize.Width, ClientSize.Height) * .46f);
+            var bounds = new RectangleF((ClientSize.Width - side) / 2f, (ClientSize.Height - side) / 2f, side, side);
+            OrbitArt.Draw(e.Graphics, _glyph, bounds, Selected ? Style.Fg : Style.Dim);
+            if (Selected) OrbitArt.Dot(e.Graphics, new PointF(ClientSize.Width / 2f, ClientSize.Height - LogicalToDeviceUnits(5)), LogicalToDeviceUnits(2), Style.Fg);
+        }
+    }
+
+    private sealed class OrbitDiscView : Control
+    {
+        private Func<float?> _battery = () => null;
+        private Func<float?> _watts = () => null;
+        internal OrbitDiscView() { DoubleBuffered = true; BackColor = Color.Black; TabStop = true; }
+        internal void SetReadings(Func<float?> battery, Func<float?> watts) { _battery = battery; _watts = watts; }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+            float side = Math.Min(ClientSize.Width, ClientSize.Height) - LogicalToDeviceUnits(10);
+            var bounds = new RectangleF((ClientSize.Width - side) / 2f, (ClientSize.Height - side) / 2f, side, side);
+            OrbitArt.Disc(e.Graphics, bounds, _battery(), _watts());
+            if (Focused && ShowFocusCues) OrbitArt.FocusArc(e.Graphics, RectangleF.Inflate(bounds, LogicalToDeviceUnits(6), LogicalToDeviceUnits(6)), Style.Fg);
+        }
+        protected override void OnKeyDown(KeyEventArgs e)
+        {
+            base.OnKeyDown(e);
+            if (e.KeyCode is Keys.Enter or Keys.Space) { OnClick(EventArgs.Empty); e.Handled = true; }
+        }
+        protected override void OnEnter(EventArgs e) { base.OnEnter(e); Invalidate(); }
+        protected override void OnLeave(EventArgs e) { base.OnLeave(e); Invalidate(); }
+    }
 
     private sealed class HistoryGraph : Control
     {

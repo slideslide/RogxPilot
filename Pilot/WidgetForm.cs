@@ -10,22 +10,19 @@ namespace RogxPowerDaemon;
 internal sealed class WidgetForm : Form
 {
     private string _layout = "标准";
-    private bool _silk, _hover, _through, _moved;
-    private int _zoom = 100, _focus;
+    private bool _silk, _hover, _through, _moved, _pinned, _panelOpen;
+    private int _zoom = 100, _focus, _boostMinutes;
+    private string _boostStatus = "";
     private Point? _drag;
-    private readonly ContextMenuStrip _preferences = Eclipse.Menu();
     private readonly Action? _openCenter;
-    private readonly Dictionary<string, Bitmap> _assets = new();
-    private Bitmap? _art;
-    private string _artKey = "", _last = "";
+    private string _last = "";
     private bool Small => _layout == "极简";
     private bool Detail => _layout == "详细";
-    private bool ControlsShown => !_through && (_hover || ContainsFocus || _preferences.Visible);
+    private bool ControlsShown => !_through && (_hover || ContainsFocus || _pinned || _panelOpen);
     private float ScaleFactor => DeviceDpi / 96f * _zoom / 100f;
     private static readonly string[] Preferences = { "续航", "均衡", "性能" };
     private static readonly Color Ink = Color.FromArgb(244,244,247), Dim = Color.FromArgb(161,165,176);
     public int Paints { get; private set; }
-    protected override bool ShowWithoutActivation => true;
     protected override CreateParams CreateParams
     {
         get
@@ -42,8 +39,12 @@ internal sealed class WidgetForm : Form
         _openCenter = openCenter;
         FormBorderStyle = FormBorderStyle.None;
         ShowInTaskbar = false;
+        TabStop = true;
+        AccessibleName = "ROGX Pilot 桌面组件";
+        AccessibleRole = AccessibleRole.Pane;
         AutoScaleMode = AutoScaleMode.None;
         StartPosition = FormStartPosition.Manual;
+        _focus = Math.Sign(PilotState.GetInt("Options.Bias")) + 1;
         SetLayout(_layout);
         var menu = Eclipse.Menu();
         foreach (var name in new[] { "极简", "标准", "详细" }) menu.Items.Add(name, null, (_, _) => SetLayout(name));
@@ -56,19 +57,24 @@ internal sealed class WidgetForm : Form
         menu.Items.Add("穿透鼠标 · 在托盘恢复", null, (_, _) => ToggleClickThrough());
         menu.Items.Add("控制中心", null, (_, _) => _openCenter?.Invoke());
         ContextMenuStrip = menu;
-        foreach (var name in Preferences) _preferences.Items.Add(name, null, (_, _) => Choose(Array.IndexOf(Preferences, name)));
-        _preferences.Closed += (_, _) => Redraw();
         DpiChanged += (_, _) => SetLayout(_layout);
         PilotState.Changed += RefreshData;
     }
 
     private void Choose(int index) => Style.Send(new { Bias = (index - 1) * 2 });
+    private async Task SendBoostAsync(int minutes)
+    {
+        string? error = await PilotState.Send(new { BoostMinutes = minutes });
+        if (IsDisposed) return;
+        _boostStatus = error ?? "";
+        if (error is null) _boostMinutes = minutes;
+        Redraw();
+    }
     public void SetTheme(bool silk) { _silk = silk; Redraw(); }
     public void SetLayout(string layout)
     {
         _layout = layout;
-        _focus = Math.Sign(PilotState.GetInt("Options.Bias")) + 1;
-        int w = Small ? 374 : 736, h = Small ? 198 : Detail ? 512 : 420;
+        int w = Small ? 374 : 736, h = Small ? 198 + (_panelOpen ? 82 : 0) : Detail ? 512 : 420;
         var area = Screen.FromPoint(IsHandleCreated ? Location : Cursor.Position).WorkingArea;
         int right = IsHandleCreated ? Right : area.Right - 24;
         ClientSize = new Size((int)Math.Round(w * ScaleFactor), (int)Math.Round(h * ScaleFactor));
@@ -89,6 +95,7 @@ internal sealed class WidgetForm : Form
     protected override void OnDeactivate(EventArgs e) { base.OnDeactivate(e); Redraw(); }
     protected override void OnMouseDown(MouseEventArgs e)
     {
+        if (e.Button == MouseButtons.Left && !_through) Focus();
         if (e.Button == MouseButtons.Left) { _drag = e.Location; _moved = false; }
         base.OnMouseDown(e);
     }
@@ -107,10 +114,32 @@ internal sealed class WidgetForm : Form
         base.OnMouseUp(e);
         if (_moved || e.Button != MouseButtons.Left) return;
         float x = e.X / ScaleFactor, y = e.Y / ScaleFactor;
-        if (Small ? x > 318 && y < 55 : x > 608 && y < 75) SetLayout(Small ? "标准" : "极简");
-        else if (Small && x > 278 && y > 126 || _silk && !Small && x is > 318 and < 425 && y is > 325 and < 387)
-            _preferences.Show(this, e.Location);
-        else if (!Small && !_silk && x is >= 36 and < 252 && y is > 338 and < 391) Choose((int)(x-36)/72);
+        RectangleF expand = ExpandBounds();
+        if (expand.Contains(x, y))
+        {
+            _panelOpen = !_panelOpen;
+            _focus = _panelOpen ? 4 : 3;
+            _hover = true;
+            SetLayout(_layout);
+            return;
+        }
+        RectangleF disc = DiscBounds();
+        if (disc.Contains(x, y)) { _pinned = !_pinned; Redraw(); return; }
+        RectangleF[] modes = ModeBounds();
+        for (int i = 0; i < modes.Length; i++)
+            if (modes[i].Contains(x, y)) { Choose(i); _focus = i; Redraw(); return; }
+        if (_panelOpen)
+        {
+            int[] durations = { 5, 15, 30, 60 };
+            RectangleF[] buttons = BoostBounds();
+            for (int i = 0; i < buttons.Length; i++)
+                if (buttons[i].Contains(x, y))
+                {
+                    int requested = _boostMinutes == durations[i] ? 0 : durations[i];
+                    _ = SendBoostAsync(requested);
+                    return;
+                }
+        }
     }
     protected override void OnMouseDoubleClick(MouseEventArgs e)
     {
@@ -119,11 +148,24 @@ internal sealed class WidgetForm : Form
     }
     protected override bool ProcessCmdKey(ref Message msg, Keys keys)
     {
-        if (keys == Keys.Escape) { _preferences.Close(); SetLayout("极简"); return true; }
-        if (keys == Keys.Enter) { if (_focus == 3) SetLayout(Small ? "标准" : "极简"); else Choose(_focus); return true; }
+        if (keys == Keys.Escape) { _panelOpen = _pinned = false; Redraw(); return true; }
+        if (keys == Keys.Enter)
+        {
+            if (_focus == 3)
+            {
+                _panelOpen = !_panelOpen;
+                _focus = _panelOpen ? 4 : 3;
+                SetLayout(_layout);
+            }
+            else if (_focus >= 4) _ = SendBoostAsync(new[] { 5, 15, 30, 60 }[_focus - 4]);
+            else Choose(_focus);
+            Redraw();
+            return true;
+        }
         if (keys is Keys.Tab or Keys.Right or Keys.Left)
         {
-            _focus = (_focus + (keys == Keys.Left ? 3 : 1)) % 4;
+            int count = _panelOpen ? 8 : 4;
+            _focus = (_focus + (keys == Keys.Left ? count - 1 : 1)) % count;
             Redraw();
             return true;
         }
@@ -152,7 +194,7 @@ internal sealed class WidgetForm : Form
     {
         if (!Visible) return;
         string signature = string.Join('|', Battery(), Number("Energy.Watts")?.ToString("F1"), Number("MinutesLeft"),
-            Number("Energy.ChargeWatts") > 0, PilotState.Get("PowerSource"), PilotState.Get("Options.Bias"),
+            Number("Energy.ChargeWatts") > 0, PilotState.Get("PowerSource"), PilotState.Get("Options.Bias"), PilotState.Get("Options.BoostUntilUtc"),
             PilotState.Get("Diagnostics.ThermalHold"), Detail ? PilotState.Get("UpdatedAt") : "");
         if (_last == signature) return;
         _last = signature;
@@ -165,155 +207,114 @@ internal sealed class WidgetForm : Form
         Present(surface);
         Paints++;
     }
-    // The selected references already include the 35% / 38% exposure. Use only their art regions.
-    private Bitmap Artwork(double? battery, double? watts)
+    private RectangleF DiscBounds() => Small ? new RectangleF(119, 4, 136, 136) : new RectangleF(274, 20, 188, 188);
+    private RectangleF ExpandBounds() => Small ? new RectangleF(312, 8, 50, 50) : new RectangleF(640, 12, 52, 52);
+    private RectangleF[] ModeBounds() => Small
+        ? new[] { new RectangleF(103, 142, 52, 52), new RectangleF(161, 142, 52, 52), new RectangleF(219, 142, 52, 52) }
+        : new[] { new RectangleF(276, 226, 52, 52), new RectangleF(342, 226, 52, 52), new RectangleF(408, 226, 52, 52) };
+    private RectangleF[] BoostBounds() => new[]
     {
-        string asset = _silk ? "silk" : Small ? "eclipse-compact" : "eclipse";
-        int load = (int)Math.Clamp(Math.Round((watts ?? 10)/2), 0, 16);
-        string key = $"{asset}:{battery}:{load}";
-        if (_art != null && _artKey == key) return _art;
-        if (!_assets.TryGetValue(asset, out var png))
-        {
-            using var stream = typeof(WidgetForm).Assembly.GetManifestResourceStream($"RogxPowerDaemon.design.{asset}.png");
-            using var image = Image.FromStream(stream!);
-            _assets[asset] = png = new Bitmap(image);
-        }
-        var bounds = _silk ? new Rectangle(0,184,736,135) : Small ? new Rectangle(176,0,198,189) : new Rectangle(290,0,446,420);
-        _art?.Dispose();
-        _art = png.Clone(bounds, PixelFormat.Format32bppArgb);
-        var data = _art.LockBits(new Rectangle(Point.Empty, _art.Size), ImageLockMode.ReadWrite, PixelFormat.Format32bppArgb);
-        var pixels = new int[data.Width * data.Height];
-        Marshal.Copy(data.Scan0, pixels, 0, pixels.Length);
-        for (int i = 0; i < pixels.Length; i++)
-        {
-            int x = i % data.Width + bounds.X, y = i / data.Width + bounds.Y;
-            if (!_silk && (Small ? x > 330 && y < 35 || x > 290 && y > 144 : x > 630 && y > 34 && y < 54)) { pixels[i]=0; continue; }
-            double exposure = 1 + (load-5)*0.035;
-            if (!_silk && battery.HasValue)
-            {
-                double angle = Math.Atan2(y - (Small ? 86 : 210), x - (Small ? 276 : 533)) + .72;
-                double width = 0.2 + battery.Value * .017;
-                exposure *= .14 + .86 * Math.Clamp((width + .35 - Math.Abs(angle)) / .7, 0, 1);
-            }
-            int color = pixels[i];
-            int r = Math.Min(255,(int)Math.Round(((color>>16)&255)*exposure));
-            int g = Math.Min(255,(int)Math.Round(((color>>8)&255)*exposure));
-            int b = Math.Min(255,(int)Math.Round((color&255)*exposure));
-            int alpha = Math.Max(r,Math.Max(g,b));
-            pixels[i] = alpha == 0 ? 0 : (alpha<<24) | ((255*r/alpha)<<16) | ((255*g/alpha)<<8) | (255*b/alpha);
-        }
-        Marshal.Copy(pixels, 0, data.Scan0, pixels.Length);
-        _art.UnlockBits(data);
-        _artKey = key;
-        return _art;
-    }
+        new RectangleF(Width / ScaleFactor / 2 - 104, Small ? 216 : 288, 44, 44),
+        new RectangleF(Width / ScaleFactor / 2 - 52, Small ? 216 : 288, 44, 44),
+        new RectangleF(Width / ScaleFactor / 2 + 8, Small ? 216 : 288, 44, 44),
+        new RectangleF(Width / ScaleFactor / 2 + 60, Small ? 216 : 288, 44, 44)
+    };
 
     internal Bitmap Render(bool preview = false)
     {
         var bmp = new Bitmap(Width, Height, PixelFormat.Format32bppPArgb);
         using var g = Graphics.FromImage(bmp);
-        g.Clear(preview ? Color.Black : Color.FromArgb(1,0,0,0));
+        g.Clear(preview ? Color.Black : Color.FromArgb(1, 0, 0, 0));
         g.ScaleTransform(ScaleFactor, ScaleFactor);
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
         var battery = Battery();
         bool dc = PilotState.Get("PowerSource") == "BAT";
         double? watts = dc ? SmoothedWatts() : null;
-        var art = Artwork(battery, watts);
-        if (_silk)
+        RectangleF disc = DiscBounds();
+        OrbitArt.Disc(g, disc, battery is double b ? (float)b : null, watts is double w ? (float)w : null, _silk);
+
+        int selected = Math.Clamp(Math.Sign(PilotState.GetInt("Options.Bias")) + 1, 0, 2);
+        OrbitGlyph[] glyphs = { OrbitArt.Mode(0), OrbitArt.Mode(1), OrbitArt.Mode(2) };
+        RectangleF[] modes = ModeBounds();
+        for (int i = 0; i < modes.Length; i++)
         {
-            float h = (float)(135 * Math.Clamp(.7+(watts ?? 10)*.03,.7,1.25));
-            if (Small) g.DrawImage(art, 170, 85-h*.33f, 204, h*.66f);
-            else g.DrawImage(art, 0, 251-h/2, 736,h);
+            RectangleF bounds = modes[i];
+            var center = new PointF(bounds.X + bounds.Width / 2, bounds.Y + bounds.Height / 2);
+            if (i == selected) OrbitArt.Dot(g, new PointF(center.X, bounds.Bottom - 5), 2.1f, Ink);
+            if (ContainsFocus && _focus == i) OrbitArt.FocusArc(g, bounds, Color.FromArgb(150, 210, 226, 255));
+            OrbitArt.Draw(g, glyphs[i], new RectangleF(center.X - 12, center.Y - 12, 24, 24), i == selected ? Ink : Dim);
         }
-        else g.DrawImage(art, Small ? 176 : 290, 0, art.Width, art.Height);
-        void TextAt(string value, float x, float y, float size, Color color, string family = "Microsoft YaHei UI", FontStyle style = FontStyle.Regular)
+
+        RectangleF expand = ExpandBounds();
+        OrbitArt.Draw(g, OrbitGlyph.Sliders, new RectangleF(expand.X + 14, expand.Y + 14, 22, 22), ControlsShown ? Ink : Dim);
+        if (ContainsFocus && _focus == 3) OrbitArt.FocusArc(g, expand, Color.FromArgb(150, 210, 226, 255));
+        Point mouse = PointToClient(Cursor.Position);
+        bool showReadout = _pinned || _hover && disc.Contains(mouse.X / ScaleFactor, mouse.Y / ScaleFactor);
+        if (showReadout) DrawReadout(g, disc, battery, watts, dc);
+        if (ContainsFocus && _focus < 3) DrawMessage(g, Preferences[_focus], Small ? 164 : 347, Small ? 126 : 281);
+        else if (_hover && modes.Any(bounds => bounds.Contains(mouse.X / ScaleFactor, mouse.Y / ScaleFactor)))
         {
-            using var font = new Font(family, size, style, GraphicsUnit.Pixel);
-            using var brush = new SolidBrush(color);
-            g.DrawString(value, font, brush, x, y, StringFormat.GenericTypographic);
+            int index = Array.FindIndex(modes, bounds => bounds.Contains(mouse.X / ScaleFactor, mouse.Y / ScaleFactor));
+            DrawMessage(g, Preferences[index], Small ? 164 : 347, Small ? 126 : 281);
         }
-        using var pen = new Pen(Dim, 1.25f);
-        using var bold = new Pen(Ink, 1.8f);
-        bool show = ControlsShown || preview;
-        if (!Small)
-        {
-            using var brush = new SolidBrush(Color.Gainsboro);
-            foreach (int x in new[] { 52,59 }) g.FillPolygon(brush,new Point[] {new(x,51),new(x+9,37),new(x+14,37),new(x+5,51)});
-            g.FillPolygon(brush,new Point[] {new(67,51),new(71,45),new(75,51)});
-            TextAt("P I L O T",85,36,12,Color.Gainsboro,"Segoe UI",FontStyle.Bold);
-        }
-        if (show)
-        {
-            int x = Small ? 346 : 641, y = Small ? 23 : 44;
-            foreach (int dx in new[] {-1,1}) foreach(int dy in new[] {-1,1})
-            {
-                int a=Small ? 7 : 2, b=Small ? 3 : 7;
-                g.DrawLines(pen,new Point[]{new(x+dx*b,y+dy*a), new(x+dx*a,y+dy*a), new(x+dx*a,y+dy*b)});
-            }
-            if (!Small) TextAt("常驻",658,35,12,Dim);
-            if (ContainsFocus && _focus == 3) g.DrawRectangle(pen,x-13,y-13,Small ? 26:63,26);
-        }
-        int left=Small ? 21 : _silk ? 333 : 52, top=Small ? 36 : _silk ? 65 : 107;
-        string caption = dc ? "预计续航" : PilotState.Get("PowerSource") is "AC" or "PD" ? "外接供电" : "等待遥测";
-        if (battery <= 20 && dc) caption += "  ·  低电量";
-        if (PilotState.GetBool("Diagnostics.ThermalHold")) caption += "  ·  温度保护";
-        TextAt(caption, left,top,Small ? 13:15,Color.Silver);
-        int start=Small ? 19 : _silk ? 288 : 53, baseline=Small ? 108 : _silk ? 163 : 228;
-        float digit=Small ? 54 : _silk ? 74:98;
-        if (dc && Number("MinutesLeft") is >= 0 and < 6000)
-        {
-            int minutes = (int)Number("MinutesLeft")!.Value;
-            if (minutes >= 600) digit *= .79f;
-            float hWidth = digit * (minutes >= 600 ? 1.08f : .54f);
-            void Digit(string value, float x, float size, Color color) => TextAt(value,x,baseline-size*1.08f,size,color,"Segoe UI Light");
-            Digit((minutes/60).ToString(),start,digit,Ink);
-            Digit("h",start+hWidth,digit*.34f,Dim);
-            Digit((minutes%60).ToString("00"),start+hWidth+digit*.31f,digit,Ink);
-            Digit("m",start+hWidth+digit*1.39f,digit*.34f,Dim);
-        }
-        else
-        {
-            string label = dc || PilotState.Get("PowerSource") is not ("AC" or "PD") ? "—" : Number("Energy.ChargeWatts") > 0 ? "充电中" : "已接电";
-            TextAt(label,start,baseline-digit*.8f,digit*.56f,Ink);
-        }
-        int bx=Small ? 23 : _silk ? 221:53, by=Small ? 150 : _silk ? 348:283;
-        g.DrawRectangle(pen,bx,by,17,10);
-        g.DrawLine(pen,bx+20,by+3,bx+20,by+7);
-        if (battery.HasValue) g.FillRectangle(Brushes.Silver,bx+2,by+2,(float)battery.Value*.13f,6);
-        TextAt(battery.HasValue ? $"{battery:0}%" : "—",bx+27,by-6,Small ? 15:17,Color.Gainsboro,"Segoe UI");
-        int px=Small ? 96 : _silk ? 454 : 141;
-        g.DrawLines(pen, new Point[] {new(px+7,by-3),new(px,by+6),new(px+6,by+6),new(px+4,by+13),new(px+11,by+3),new(px+6,by+3),new(px+7,by-3)});
-        TextAt(dc && Number("Energy.Watts") is double power ? $"{power:0.0} W" : "—", px+19,by-6,Small ? 15:17,Color.Gainsboro,"Segoe UI");
-        int selected = Math.Sign(PilotState.GetInt("Options.Bias"))+1;
-        if (show && (Small || _silk))
-        {
-            int x = Small ? 305 : 344;
-            TextAt(Preferences[ContainsFocus && _focus < 3 ? _focus : selected]+"  ﹀",x,by-5,14,Ink);
-            if (ContainsFocus && _focus < 3) g.DrawRectangle(pen,x-6,by-8,62,27);
-        }
-        else if (show) for (int i=0;i<3;i++)
-        {
-            int x=52+i*72;
-            TextAt(Preferences[i],x,353,15,i==selected ? Ink:Dim,"Microsoft YaHei UI",i==selected ? FontStyle.Bold:FontStyle.Regular);
-            if (i==selected) g.DrawLine(bold,x+8,385,x+24,385);
-            if (ContainsFocus && _focus==i) g.DrawRectangle(pen,x-5,350,42,32);
-        }
-        if (Detail) DrawDetails(g);
+        else if (ContainsFocus && _focus == 3) DrawMessage(g, "快捷控制", Small ? 292 : 628, Small ? 58 : 64);
+        else if (ContainsFocus && _focus >= 4) DrawMessage(g, $"限时释放 {new[] { 5, 15, 30, 60 }[_focus - 4]} 分钟", Small ? 130 : 300, Small ? 204 : 278);
+        else if (_hover && expand.Contains(mouse.X / ScaleFactor, mouse.Y / ScaleFactor))
+            DrawMessage(g, "快捷控制", Small ? 292 : 628, Small ? 58 : 64);
+        if (_panelOpen) DrawBoost(g);
+        if (Detail && showReadout) DrawDetails(g);
         return bmp;
     }
+
+    private void DrawReadout(Graphics g, RectangleF disc, double? battery, double? watts, bool dc)
+    {
+        using var font = new Font("Microsoft YaHei UI", 12, GraphicsUnit.Pixel);
+        string percent = battery.HasValue ? $"{battery:0}%" : "电量未知";
+        string power = watts.HasValue ? $"{watts:0.0} W" : "功率未知";
+        double? minutesLeft = Number("MinutesLeft");
+        string time = dc && minutesLeft is >= 0 and < 6000
+            ? $"{(int)minutesLeft.Value / 60} 小时 {(int)minutesLeft.Value % 60} 分"
+            : PilotState.GetBool("Diagnostics.ThermalHold") ? "温度保护" : "";
+        string readout = string.Join("   ·   ", new[] { percent, time, power }.Where(value => !string.IsNullOrWhiteSpace(value)));
+        SizeF size = g.MeasureString(readout, font);
+        g.DrawString(readout, font, Brushes.Gainsboro, disc.Left + (disc.Width - size.Width) / 2, disc.Bottom - 28);
+    }
+
+    private void DrawBoost(Graphics g)
+    {
+        float center = Width / ScaleFactor / 2;
+        OrbitArt.Draw(g, OrbitGlyph.Timer, new RectangleF(center - 140, Small ? 226 : 298, 24, 24), Dim);
+        int[] durations = { 5, 15, 30, 60 };
+        RectangleF[] bounds = BoostBounds();
+        using var font = new Font("Segoe UI", 13, GraphicsUnit.Pixel);
+        for (int i = 0; i < durations.Length; i++)
+        {
+            RectangleF box = bounds[i];
+            string value = durations[i].ToString(CultureInfo.InvariantCulture);
+            SizeF size = g.MeasureString(value, font);
+            g.DrawString(value, font, _boostMinutes == durations[i] ? Brushes.White : Brushes.Silver,
+                box.X + (box.Width - size.Width) / 2, box.Y + (box.Height - size.Height) / 2);
+            if (_boostMinutes == durations[i]) OrbitArt.Dot(g, new PointF(box.Right - 5, box.Top + 5), 2, Ink);
+            if (ContainsFocus && _focus == i + 4) OrbitArt.FocusArc(g, box, Color.FromArgb(150, 210, 226, 255));
+        }
+        if (_boostStatus.Length > 0) DrawMessage(g, _boostStatus, center - 85, Small ? 258 : 348);
+        else if (_boostMinutes > 0) DrawMessage(g, $"限时释放 {_boostMinutes} 分钟", center - 70, Small ? 258 : 348);
+    }
+
     private static void DrawDetails(Graphics g)
     {
-        using var font = new Font("Microsoft YaHei UI",14,GraphicsUnit.Pixel);
+        using var font = new Font("Microsoft YaHei UI", 13, GraphicsUnit.Pixel);
         string Metric(string path) => Number(path)?.ToString("F1") ?? "—";
-        g.DrawString($"核心 {Metric("Sensors.CoreWatts")} W     APU {Metric("Sensors.PackageWatts")} W     {Metric("Sensors.Temp")} °C     CC6 {Metric("Sensors.Cc6")} %",font, Brushes.Gainsboro,50,425);
-        g.DrawString(PilotState.Get("ActiveScenarioLabel") + "   ·   " + PilotState.Get("LoadTier"),font,Brushes.Silver,50,455);
-        if (PilotState.Data["History"] is not JsonArray history) return;
-        var values = history.Select(s => s?["Watts"]?.GetValue<double>()).OfType<double>().ToArray();
-        if(values.Length < 2) return;
-        double min=values.Min(), range=Math.Max(.5,values.Max()-min);
-        g.DrawLines(Pens.Silver,values.Select((w,i) => new PointF(495+184f*i/(values.Length-1),475-(float)(45*(w-min)/range))).ToArray());
+        g.DrawString($"CPU {Metric("Sensors.CoreWatts")} W   SoC {Metric("Sensors.PackageWatts")} W   {Metric("Sensors.Temp")} °C   CC6 {Metric("Sensors.Cc6")} %", font, Brushes.Gainsboro, 50, 425);
+        DrawMessage(g, PilotState.Get("ActiveScenarioLabel") + "   ·   " + PilotState.Get("LoadTier"), 50, 455);
     }
+
+    private static void DrawMessage(Graphics g, string message, float x, float y)
+    {
+        using var font = new Font("Microsoft YaHei UI", 12, GraphicsUnit.Pixel);
+        g.DrawString(message, font, Brushes.Gainsboro, x, y);
+    }
+
     private void Present(Bitmap bitmap)
     {
         IntPtr dc=CreateCompatibleDC(IntPtr.Zero), handle=bitmap.GetHbitmap(Color.FromArgb(0));
@@ -334,9 +335,6 @@ internal sealed class WidgetForm : Form
         if (disposing)
         {
             PilotState.Changed -= RefreshData;
-            _preferences.Dispose();
-            _art?.Dispose();
-            foreach (var asset in _assets.Values) asset.Dispose();
         }
         base.Dispose(disposing);
     }

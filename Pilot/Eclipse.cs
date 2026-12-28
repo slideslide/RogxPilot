@@ -133,17 +133,31 @@ internal sealed class PilotHeader : Panel
 internal sealed class NavButton : Button
 {
     private bool _active;
+    private readonly OrbitGlyph _glyph;
+    private readonly ToolTip _tip = new();
 
-    public NavButton(string title)
+    public NavButton(string title) : this(title, title switch
     {
-        Text = title;
-        AutoSize = true;
-        AutoSizeMode = AutoSizeMode.GrowAndShrink;
-        Padding = new Padding(8, 7, 8, 8);
-        Margin = new Padding(0, 0, 12, 0);
+        "快捷控制" or "运行控制" => OrbitGlyph.Sliders,
+        "概览" => OrbitGlyph.Home,
+        "场景配置" => OrbitGlyph.Grid,
+        "应用策略" => OrbitGlyph.Apps,
+        "历史与诊断" => OrbitGlyph.History,
+        _ => OrbitGlyph.Info
+    }) { }
+
+    public NavButton(string title, OrbitGlyph glyph)
+    {
+        Text = "";
+        AccessibleName = title;
+        AccessibleDescription = "页面导航";
+        _glyph = glyph;
+        _tip.SetToolTip(this, title);
+        Size = new Size(52, 52);
+        Margin = new Padding(3, 1, 3, 1);
         Eclipse.ButtonStyle(this);
         BackColor = Style.Bg;
-        FlatAppearance.MouseOverBackColor = Style.Card;
+        FlatAppearance.MouseOverBackColor = Style.Bg;
         ForeColor = Style.Dim;
         AccessibleRole = AccessibleRole.PageTab;
     }
@@ -158,12 +172,16 @@ internal sealed class NavButton : Button
 
     protected override void OnPaint(PaintEventArgs e)
     {
-        base.OnPaint(e);
-        if (_active)
+        e.Graphics.Clear(Parent?.BackColor ?? Style.Bg);
+        var bounds = new RectangleF(5, 5, Width - 10, Height - 10);
+        if (_active || ClientRectangle.Contains(PointToClient(MousePosition)))
         {
-            int thickness = LogicalToDeviceUnits(2);
-            e.Graphics.FillRectangle(Brushes.White, Width / 4, Height - thickness, Width / 2, thickness);
+            using var halo = new SolidBrush(Color.FromArgb(_active ? 25 : 13, Style.Fg));
+            e.Graphics.FillEllipse(halo, bounds);
         }
+        OrbitArt.Draw(e.Graphics, _glyph, RectangleF.Inflate(bounds, -10, -10), _active || Focused ? Style.Fg : Style.Dim);
+        if (_active) OrbitArt.Dot(e.Graphics, new PointF(Width / 2f, Height - 4f), Math.Max(1.5f, LogicalToDeviceUnits(1)), Style.Fg);
+        if (Focused && ShowFocusCues) OrbitArt.FocusArc(e.Graphics, bounds, Style.Fg);
     }
 }
 
@@ -203,8 +221,7 @@ internal class ActionButton : Button
         g.FillPath(brush, shape);
         TextRenderer.DrawText(g, Text, Font, ClientRectangle, Enabled ? ForeColor : Style.Dim,
             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
-        if (Focused && ShowFocusCues)
-            ControlPaint.DrawFocusRectangle(g, Rectangle.Inflate(ClientRectangle, -3, -3), ForeColor, color);
+        if (Focused && ShowFocusCues) OrbitArt.FocusArc(g, ClientRectangle, ForeColor);
     }
 }
 
@@ -217,15 +234,15 @@ internal sealed class NumberField : Panel
     internal NumberField(int min, int max, int step, int value)
     {
         BackColor = Eclipse.Surface;
-        Size = new Size(130, 36);
+        Size = new Size(152, 44);
         _editor = new NumericUpDown
         {
             Minimum = min, Maximum = max, Increment = step, Value = value,
             BorderStyle = BorderStyle.None, BackColor = BackColor, ForeColor = Style.Fg,
             TextAlign = HorizontalAlignment.Center
         };
-        var down = new ActionButton { Dock = DockStyle.Left, Width = 34, Text = "−", AccessibleName = "减少" };
-        var up = new ActionButton { Dock = DockStyle.Right, Width = 34, Text = "+", AccessibleName = "增加" };
+        var down = new ActionButton { Dock = DockStyle.Left, Width = 44, Text = "−", AccessibleName = "减少" };
+        var up = new ActionButton { Dock = DockStyle.Right, Width = 44, Text = "+", AccessibleName = "增加" };
         var field = new Panel { Dock = DockStyle.Fill };
         field.Controls.Add(_editor);
         field.Layout += (_, _) =>
