@@ -369,7 +369,19 @@ internal sealed class CenterForm : Form
         hint.AutoSize = false;
         hint.TextAlign = ContentAlignment.MiddleCenter;
         hint.SetBounds(12, 252, hero.Width - 24, 30);
-        void ShowDiscDetails() => hint.Text = $"{_live.GetValueOrDefault("Battery")?.Text} · {_live.GetValueOrDefault("Forecast")?.Text} · {_live.GetValueOrDefault("WholePower")?.Text}";
+        void ShowDiscDetails()
+        {
+            PilotState.RefreshSync();
+            string battery = PilotState.Get("BatteryPercent") is { } percent && percent != "—" ? $"{percent}%" : "电量未知";
+            string minutes = PilotState.Get("MinutesLeft") is { } remaining && remaining != "—" ? $"{remaining} 分钟" : "续航未知";
+            string power = PilotState.Get("PowerSource") switch
+            {
+                "BAT" => $"{PilotState.Get("Energy.Watts")} W",
+                "PD" or "AC" => "外接供电",
+                _ => "功率未知"
+            };
+            hint.Text = $"{battery} · {minutes} · {power}";
+        }
         disc.Click += (_, _) => ShowDiscDetails();
         disc.Enter += (_, _) => ShowDiscDetails();
         hero.Controls.Add(hint);
