@@ -167,10 +167,39 @@ internal static class Readings
     internal static DateTimeOffset? BoostEnd => DateTimeOffset.TryParse(PilotState.Get("Options.BoostUntilUtc"), out var end)
         && end > DateTimeOffset.UtcNow ? end.ToLocalTime() : null;
     internal static string Boost => !Connected ? "状态待确认" : BoostEnd is DateTimeOffset end ? $"限时释放至 {end:HH:mm}" : "未启用";
+    internal static string ControlMode
+    {
+        get
+        {
+            if (!bool.TryParse(PilotState.Get("Options.Enabled"), out bool enabled)) return "";
+            if (!enabled) return "pause";
+            string mode = PilotState.Get("Options.Mode");
+            return mode is "manual" or "auto" ? mode : "";
+        }
+    }
+    internal static string ModeLabel => ControlMode switch
+    {
+        "auto" => "自动", "manual" => "手动", "pause" => "暂停", _ => "调度待确认"
+    };
+
     internal static string Tier(string tier) => tier switch
     {
         "Fixed" or "0" => "固定档", "Idle" or "1" => "空闲", "Light" or "2" => "轻载",
         "Work" or "3" => "办公", "Compute" or "4" => "计算", "Graphics" or "5" => "图形", _ => "待确认"
+    };
+
+    internal static string CategoryName(string? category) => category switch
+    {
+        "game" => "游戏", "video" => "视频", "browser" => "浏览器",
+        "development" => "开发", "remote" => "远程", "office" => "办公",
+        "other" => "其他", _ => "分类未知"
+    };
+
+    internal static string Decision => PilotState.Get("Decision", "") switch
+    {
+        "" => "等待守护进程状态",
+        var text when text.StartsWith("帧时间反馈") => "帧时间反馈 · " + Tier(PilotState.Get("LoadTier")),
+        var text => text
     };
 
     internal static string Action => PilotState.Get("LastAction") switch

@@ -126,6 +126,8 @@ internal static class PilotState
     internal const string PathName = "C:/ProgramData/RogxPowerDaemon/state.json";
     private static bool _preview;
     public static DateTimeOffset? LastGoodSampleUtc { get; private set; }
+    internal static readonly UndoHistory Undo = new();
+    internal static readonly DecisionTrail Trail = new();
     private static bool _sending;
     public static bool Sending => _sending;
     public static string Notice { get; private set; } = "";
@@ -222,6 +224,9 @@ internal static class PilotState
         var now = DateTimeOffset.UtcNow;
         Data["Version"] = "3.0.1";
         Data["Protocol"] = 2;
+        Data["InstanceId"] = Guid.NewGuid().ToString("D");
+        Data["ConfigRevision"] = 0L;
+        Undo.Clear();
         var history = new JsonArray();
         double[] powers = { 7.6, 7.8, 8.4, 8.1, 7.5, 7.2, 7.4, 8.8, 12.1, 14.9, 14.2, 11.7, 9.2,
             8.7, 8.3, 8.2, 9.3, 10.1, 10.3, 9.8, 9.4, 8.8, 8.2, 7.8, 7.6, 7.9, 8.2, 8.4 };
@@ -260,6 +265,8 @@ internal static class PilotState
         Data["UpdatedAt"] = now.ToString("O");
         LastGoodSampleUtc = now;
         _snapshotStatus = "本机预览 · 合成数据";
+        Trail.Clear();
+        Trail.Observe();
         Changed?.Invoke();
     }
     public static event Action? Changed;
@@ -306,6 +313,7 @@ internal static class PilotState
             _read = modified;
             LastGoodSampleUtc = check.UpdatedAtUtc;
             SetStatus("守护进程在线");
+            Trail.Observe();
             Changed?.Invoke();
         }
         catch (IOException e) when ((e.HResult & 0xffff) is 32 or 33)
@@ -362,6 +370,7 @@ internal static class PilotState
     private static void SetUnavailable(SnapshotAgeState state, string? message = null)
     {
         bool changed = Data.Count > 0;
+        Undo.Clear();
         Data = new();
         _read = DateTime.MinValue;
         changed |= SetStatus(message ?? state switch
@@ -371,7 +380,11 @@ internal static class PilotState
             SnapshotAgeState.Stale => "快照已过期",
             _ => "快照时间无效"
         });
-        if (changed) Changed?.Invoke();
+        if (changed)
+        {
+            Trail.Disconnect(DateTimeOffset.Now);
+            Changed?.Invoke();
+        }
     }
     private static bool SetStatus(string status)
     {
@@ -390,7 +403,20 @@ internal static class PilotState
     public static int GetInt(string path, int fallback = 0) => int.TryParse(Get(path), out var n) ? n : fallback;
     public static bool GetBool(string path, bool fallback = false) => bool.TryParse(Get(path), out var b) ? b : fallback;
 
-    public static async Task<string?> Send(object patch)
+    public static Task<string?> Send(object patch) => Save(patch, null);
+
+    internal static async Task<string?> RestoreSetting(SettingUndo saved)
+    {
+        RefreshSync();
+        if (!ReferenceEquals(Undo.Get(saved.Scene), saved))
+        {
+            Notify("设置已变化，请重新核对", true);
+            return Notice;
+        }
+        return await Save(saved.Before, saved);
+    }
+
+    private static async Task<string?> Save(object patch, SettingUndo? restoring)
     {
         if (_sending) return "正在等待上一项设置";
         if (!Readings.Connected)
@@ -398,21 +424,41 @@ internal static class PilotState
             Notify("请等待守护服务重新连接", true);
             return Notice;
         }
+        var request = Guid.NewGuid();
+        Guid.TryParse(Get("InstanceId"), out var instance);
+        long.TryParse(Get("ConfigRevision"), out var previous);
+        var fields = JsonSerializer.SerializeToElement(patch);
+        var candidate = restoring == null && GetInt("Protocol") == 2
+            ? SettingUndo.Capture(fields, Data["Options"] as JsonObject) : null;
         _sending = true;
         Notify("正在保存…");
         SettingResult result;
         try
         {
-            result = _preview ? new(ApplyPreviewPatch(patch), "已应用到预览") : await PilotClient.Send(patch);
-            if (result.Error == null) RefreshSync();
+            result = _preview ? new(ApplyPreviewPatch(fields), "已应用到预览") : await PilotClient.Send(fields, request);
+            if (result.Error == null)
+            {
+                if (_preview && GetInt("Protocol") == 2)
+                {
+                    Data["UpdatedAt"] = DateTimeOffset.UtcNow.ToString("O");
+                    Data["ConfigRevision"] = previous + 1;
+                    Data["LastCommand"] = JsonSerializer.SerializeToNode(new
+                    {
+                        InstanceId = instance, RequestId = request, ConfigRevision = previous + 1,
+                        Ok = true, Status = "accepted", Fields = fields.EnumerateObject().Select(p => p.Name)
+                    });
+                }
+                RefreshSync();
+                Undo.Confirm(instance, request, previous, candidate, restoring);
+                if (_preview) Trail.Observe();
+            }
         }
         finally { _sending = false; }
         Notify(result.Error ?? result.Notice ?? "已受理", result.Error != null);
         return result.Error;
     }
-    private static string? ApplyPreviewPatch(object patch)
+    private static string? ApplyPreviewPatch(JsonElement change)
     {
-        var change = JsonSerializer.SerializeToElement(patch);
         try
         {
             if (change.TryGetProperty("ResetPerCore", out _)) return "本机预览不执行硬件回退";

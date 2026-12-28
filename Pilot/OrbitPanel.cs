@@ -85,9 +85,10 @@ internal sealed class OrbitDiscView : Control
     internal void RefreshReading()
     {
         var charge = Readings.Battery;
-        float? watts = Readings.HaloWatts() is float n ? MathF.Round(n, 1) : null;
+        float? watts = Readings.HaloWatts();
         string readout = Readings.Readout;
-        if (charge != _charge || watts != _watts || ShowReadings && readout != _readout) Invalidate();
+        if (charge != _charge || OrbitArt.HaloAlpha(watts) != OrbitArt.HaloAlpha(_watts) ||
+            ShowReadings && readout != _readout) Invalidate();
         _charge = charge;
         _watts = watts;
         _readout = readout;

@@ -77,7 +77,7 @@ internal static class PilotClient
         return new(null, "服务已确认设置");
     }
 
-    internal static async Task<SettingResult> Send(object patch)
+    internal static async Task<SettingResult> Send(object patch, Guid request)
     {
         try
         {
@@ -89,7 +89,6 @@ internal static class PilotClient
             }
             if (!Guid.TryParse(PilotState.Get("InstanceId"), out var instance) ||
                 !long.TryParse(PilotState.Get("ConfigRevision"), out var expected)) return new("服务版本信息不完整");
-            Guid request = Guid.NewGuid();
             JsonObject answer;
             try
             {

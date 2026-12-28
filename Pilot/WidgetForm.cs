@@ -18,7 +18,10 @@ internal sealed class WidgetForm : Form
     private bool _moved, _pinned, _panelOpen, _keyboard;
     private int _zoom = 100, _focus = Disc, _hot = -1;
     private Point? _drag;
-    private string _last = "";
+    private readonly record struct PaintState(string Layout, bool Silk, bool Through, Size Size, int Highlight,
+        bool Keyboard, bool Expanded, float? Battery, int Halo, int Preference, DateTimeOffset? Boost,
+        bool Writable, bool Error, string Hint, string Readout, string Details);
+    private PaintState? _last;
     private RectangleF[] _targets = Array.Empty<RectangleF>();
     private float _width, _hintY;
     private bool Detail => LayoutName == "详细";
@@ -272,7 +275,7 @@ internal sealed class WidgetForm : Form
     protected override void OnVisibleChanged(EventArgs e)
     {
         base.OnVisibleChanged(e);
-        _last = "";
+        _last = null;
         if (Visible) { Redraw(); Remember(); }
         else Dismiss();
     }
@@ -391,8 +394,10 @@ internal sealed class WidgetForm : Form
     private void Redraw()
     {
         if (!IsHandleCreated || IsDisposed || !Visible) return;
-        string signature = string.Join('|', LayoutName, Silk, Through, Size, Highlight, _keyboard, _panelOpen,
-            Readings.Battery, Readings.HaloWatts()?.ToString("F1"), Readings.Preference, Readings.BoostEnd, Hint(),
+        // Hidden numbers do not affect the bitmap. Match the alpha actually used by the renderer.
+        var signature = new PaintState(LayoutName, Silk, Through, Size, Highlight, _keyboard, _panelOpen,
+            Readings.Battery, OrbitArt.HaloAlpha(Readings.HaloWatts(), Silk), Readings.Preference, Readings.BoostEnd,
+            PilotClient.Writable && !PilotState.Sending, PilotState.Error, Hint(),
             ShowReadout ? Readings.Readout : "", ShowReadout && Detail ? string.Join('|', Details()) : "");
         if (signature == _last) return;
         using var surface = Render();

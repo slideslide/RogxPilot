@@ -25,7 +25,8 @@ internal static class LocalReport
         var (slow, fast) = Readings.FirmwareLimits;
         var report = new
         {
-            Schema = 1, Preview = PilotState.PreviewMode, GeneratedUtc = DateTimeOffset.UtcNow,
+            Schema = 1, Preview = PilotState.PreviewMode, Channel = PilotState.PreviewMode ? "simulation" : "validation",
+            GeneratedUtc = DateTimeOffset.UtcNow,
             Client = VersionText, ClientBuild = Client.ManifestModule.ModuleVersionId, ClientRuntime = Environment.Version.ToString(),
             Service, ServiceBuild = Build("ServiceBuild"), ServiceRuntime = VersionField("Runtime"), Protocol,
             Probe, ProbeBuild = Build("ProbeBuild"), ProbeRuntime = VersionField("ProbeRuntime"),

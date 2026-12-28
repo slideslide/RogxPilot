@@ -183,9 +183,15 @@ internal static class Inspect
                 {
                     var grid = Visible(form).OfType<DataGridView>().Single();
                     var page = Visible(form).OfType<FlowLayoutPanel>().First(p => p.AutoScroll);
-                    page.AutoScrollPosition = new Point(0, U(368));
+                    form.ActiveControl = grid;
                     grid.CurrentCell = grid[2, 6];
+                    page.ScrollControlIntoView(grid);
+                    int scrollTo = grid.Parent!.Parent!.Top - page.AutoScrollPosition.Y;
+                    page.AutoScrollPosition = new Point(0, scrollTo);
                     Pump(form);
+                    var highlight = grid.GetCellDisplayRectangle(2, 6, true);
+                    var selected = page.PointToClient(grid.PointToScreen(highlight.Location));
+                    Check(selected.Y >= 0 && selected.Y + highlight.Height <= page.ClientSize.Height, $"selected core is visible {selected.Y} scroll {page.AutoScrollPosition.Y} target {scrollTo}");
                     var scroll = page.AutoScrollPosition;
                     PilotState.Notify("");
                     Pump(form);
@@ -512,6 +518,7 @@ internal static class Inspect
     }
     static void TestActions(CenterForm form)
     {
+        PilotState.InitializePreview();
         OrbitButton Symbol(string title) => Visible(form).OfType<OrbitButton>().Single(x => x.AccessibleName == title);
         void Click(string name) { var b = Symbol(name); Check(b.Enabled, "enabled " + name); b.PerformClick(); Pump(form); }
         void TestFrames(string title, bool observe, bool feedback)
@@ -533,6 +540,28 @@ internal static class Inspect
         PilotState.Data["Options"]!["TargetMinutes"] = 270;
         PilotState.Notify("");
         Check(minutes.Value == 270, "external field change supersedes stale draft");
+        PilotState.Data["Options"]!.AsObject().Remove("Mode");
+        PilotState.Notify("");
+        Check(!Symbol("恢复自动").Selected && !Symbol("应用所选手动档位").Selected && !Symbol("暂停自动调档").Selected &&
+            LabelValue("当前策略").Contains("调度待确认"), "missing mode makes no selection");
+        PilotState.Data["Options"]!["Mode"] = "auto";
+        PilotState.Notify("");
+        var undo = Field<OrbitButton>(form, "_undoSetting");
+        Check(!undo.Visible, "undo starts hidden");
+        Click("暂停自动调档");
+        Check(undo.Visible && undo.AccessibleDescription == "启用调度", "explain previous setting");
+        InspectLayout(form, "undo-mode");
+        Snap(form, "undo-mode");
+        Click("撤销最近设置");
+        Check(PilotState.GetBool("Options.Enabled") && !undo.Visible, "undo once");
+        Click("应用所选手动档位");
+        Check(undo.Visible && PilotState.Get("Options.Mode") == "manual", "undo composite ready");
+        Click("撤销最近设置");
+        Check(PilotState.Get("Options.Mode") == "auto" && PilotState.Get("Options.ManualTier") == "Work", "restore composite");
+        TestFrames("仅观察，不调档", true, false);
+        Check(undo.AccessibleDescription == "关闭帧采集", "undo both frame options");
+        Click("撤销最近设置");
+        Check(!PilotState.GetBool("Options.ObserveFrames") && !PilotState.GetBool("Options.AdaptiveFrames"), "undo frame pair");
         TestFrames("仅观察，不调档", true, false);
         TestFrames("按显示帧时间调档", false, true);
         TestFrames("关闭游戏帧采集", false, false);
@@ -540,7 +569,7 @@ internal static class Inspect
         PilotState.Data.Remove("Protocol");
         PilotState.Data["Options"]!.AsObject().Remove("ObserveFrames");
         PilotState.Notify("");
-        Check(!Symbol("仅观察，不调档").Enabled, "legacy cannot observe");
+        Check(!Symbol("仅观察，不调档").Enabled && !undo.Visible, "legacy cannot observe or undo");
         TestFrames("按显示帧时间调档", false, true);
         TestFrames("关闭游戏帧采集", false, false);
         PilotState.InitializePreview();
@@ -595,6 +624,85 @@ internal static class Inspect
         ((Button)Confirm().Controls[2]).PerformClick();
         Check(!confirm.Visible && Samples() == 0, "confirmed delete");
         form.SelectPage(4);
+        var trail = PilotState.Trail;
+        var filter = Visible(form).Single(x => x.AccessibleName == "筛选记录");
+        string LabelValue(string caption) => Visible(form).OfType<Label>().Single(x => x.AccessibleName == caption).Text;
+        void SelectFilter(int item) { filter.GetType().GetProperty("SelectedIndex")!.SetValue(filter, item); Pump(form); }
+        Check(trail.Entries.Count > 3 && Symbol("跟随最新变化").Selected, "latest observed change");
+        SelectFilter(1);
+        Check(LabelValue("触发与环境").Contains("清除应用记录") && Symbol("上一条变化").Enabled, "settings filter");
+        Click("上一条变化");
+        string first = LabelValue("触发与环境");
+        Check(!Symbol("跟随最新变化").Selected && Symbol("下一条变化").Enabled, "browse past entry");
+        PilotState.Data["Diagnostics"]!["ThermalHold"] = true;
+        PilotState.Data["Diagnostics"]!["RuleTier"] = "Graphics";
+        PilotState.Data["LoadTier"] = "Work";
+        PilotState.Data["Decision"] = "温升保护，限制持续负载";
+        PilotState.Data["CpuBusyPercent"] = 18.1;
+        PilotState.Data["Diagnostics"]!["CoreProfile"] = System.Text.Json.JsonSerializer.SerializeToNode(new
+        {
+            Cores = Enumerable.Range(0, 16).Select(i => new { Core = i, Ccd = i / 8, Stable = i % 2 == 0 })
+        });
+        PilotState.Data["Sensors"]!["CoreCc6"]![15] = 100.0;
+        PilotState.Data["Sensors"]!["CorePower"]![15] = 12.589;
+        PilotState.Data["Diagnostics"]!["PptReadUtc"] = PilotState.Get("UpdatedAt");
+        PilotState.Data["Diagnostics"]!["PptMatched"] = false;
+        trail.Observe();
+        PilotState.Notify("");
+        Check(first == LabelValue("触发与环境") && !Symbol("跟随最新变化").Selected, "keep cursor on incoming entry");
+        Click("下一条变化");
+        Check(Symbol("跟随最新变化").Selected, "return to newest filtered entry");
+        SelectFilter(3);
+        Check(LabelValue("触发与环境").Contains("开始观察") && !Symbol("上一条变化").Enabled, "connections filter");
+        SelectFilter(2);
+        Check(LabelValue("当时负载").Contains("18.1%") && LabelValue("决策与限制").Contains("图形 → 办公") &&
+            LabelValue("当时回读").Contains("上限不匹配"), "protection filter and measured limits");
+        SelectFilter(0);
+        Click("上一条变化");
+        Click("跟随最新变化");
+        Check(LabelValue("决策与限制") == "图形 → 办公 · 温升保护，限制持续负载", "resume following without repeating protection");
+        var page = Visible(form).OfType<FlowLayoutPanel>().First(p => p.AutoScroll);
+        var original = form.ClientSize;
+        foreach (var size in new[] { "default", "narrow" })
+        {
+            if (size == "narrow") form.ClientSize = new Size(UiScale.Units(form, 362), UiScale.Units(form, 520));
+            page.AutoScrollPosition = Point.Empty;
+            Pump(form);
+            var coreGrid = Visible(form).OfType<DataGridView>().Single();
+            Check(coreGrid[4, 0].Value?.ToString()?.Contains("候选") == true &&
+                coreGrid[4, 15].Value?.ToString()?.Contains("排除") == true && LabelValue("CCD 与能效画像").Contains("8 个"), "stable status " + size);
+            var coreCard = coreGrid.Parent!.Parent!;
+            page.AutoScrollPosition = new Point(0, coreCard.Top);
+            Pump(form);
+            Snap(form, "cores-" + size);
+            var lastCore = coreGrid.GetCellDisplayRectangle(3, 15, true);
+            var location = page.PointToClient(coreGrid.PointToScreen(lastCore.Location));
+            int below = location.Y + lastCore.Height - page.ClientSize.Height;
+            if (below > 0) page.AutoScrollPosition = new Point(0, below - page.AutoScrollPosition.Y + 4);
+            Pump(form);
+            location = page.PointToClient(coreGrid.PointToScreen(lastCore.Location));
+            Check(lastCore.Height > 0 && location.Y >= 0 && location.Y + lastCore.Height <= page.ClientSize.Height,
+                "last core visible " + size);
+            Snap(form, "cores-end-" + size);
+            page.AutoScrollPosition = Point.Empty;
+            Pump(form);
+            page.AutoScrollPosition = new Point(0, filter.Parent!.Parent!.Top);
+            InspectLayout(form, "trail-" + size);
+            Snap(form, "trail-" + size);
+        }
+        form.ClientSize = original;
+        PilotState.Notify("");
+        int observed = trail.Entries.Count;
+        Click("清除调度记录");
+        var trailConfirm = Confirm();
+        Check(trailConfirm.Visible, "trail confirmation");
+        Key(form, Keys.Escape);
+        Check(!trailConfirm.Visible && trail.Entries.Count == observed, "cancel clear trail");
+        Click("清除调度记录");
+        ((Button)Confirm().Controls[2]).PerformClick();
+        Check(!trailConfirm.Visible && trail.Entries.Count == 0 && !Symbol("清除调度记录").Enabled &&
+            LabelValue("记录时间").Contains("暂无") && PilotState.Data["History"]!.AsArray().Count == 28, "clear only observation history");
+        page.AutoScrollPosition = Point.Empty;
         Click("清除放电历史");
         var history = Confirm();
         InspectLayout(form, "clear-history");
@@ -603,11 +711,118 @@ internal static class Inspect
         Click("清除放电历史");
         ((Button)Confirm().Controls[2]).PerformClick();
         Check(!history.Visible && PilotState.Data["History"]!.AsArray().Count == 0 && !Symbol("清除放电历史").Enabled, "cleared history");
+        Check(PilotState.Undo.Get() == null, "clear action is not reversible");
+        PilotState.InitializePreview();
+        form.SelectPage(2);
+        var scene = Field<NumberField>(form, "_sceneBias");
+        var sceneUndo = Field<OrbitButton>(form, "_undoScene");
+        scene.Value = 2;
+        Click("保存此场景偏好");
+        Check(sceneUndo.Enabled && PilotState.GetInt("Options.SceneBiases.Home_BAT_Open") == 2, "scene undo ready");
+        Click("外出 · 电池 · 开盖");
+        Check(!sceneUndo.Enabled, "scene-specific undo");
+        scene.Value = -1;
+        Click("保存此场景偏好");
+        Click("在家 · 电池 · 开盖");
+        Click("撤销上次调整");
+        Check(PilotState.GetInt("Options.SceneBiases.Home_BAT_Open") == 0 && !sceneUndo.Enabled && scene.Value == 0, "scene undo once");
+        Click("外出 · 电池 · 开盖");
+        Check(sceneUndo.Enabled && scene.Value == -1, "retain independent scene edits");
+        PilotState.Data["ConfigRevision"] = PilotState.GetInt("ConfigRevision") + 1;
+        PilotState.Trail.Observe();
+        Check(PilotState.Trail.Entries[^1].Source.StartsWith("设置变化"), "an expired boost cannot repeat a prior command label");
+        PilotState.Notify("");
+        Check(!sceneUndo.Enabled, "foreign edit invalidates scene undo");
+        PilotState.InitializePreview();
+        form.SelectPage(1);
+        Click("性能优先");
+        var previous = PilotState.Undo.Get()!;
+        Check(undo.Visible && previous?.Description == "均衡", "undo preference");
+        PilotState.Data["InstanceId"] = Guid.NewGuid().ToString("D");
+        Check(PilotState.RestoreSetting(previous!).GetAwaiter().GetResult() != null &&
+            PilotState.GetInt("Options.Bias") == 2 && !undo.Visible, "restart cannot replay old undo");
+        PilotState.InitializePreview();
+        Click("性能优先");
+        previous = PilotState.Undo.Get()!;
+        PilotState.Data["LastCommand"]!["RequestId"] = Guid.NewGuid().ToString("D");
+        Check(PilotState.RestoreSetting(previous).GetAwaiter().GetResult() != null &&
+            PilotState.GetInt("Options.Bias") == 2 && !undo.Visible, "mismatched request cannot undo");
+        PilotState.InitializePreview();
+        Click("偏向性能");
+        previous = PilotState.Undo.Get()!;
+        PilotState.Data["Options"]!["Bias"] = -2;
+        Check(PilotState.RestoreSetting(previous).GetAwaiter().GetResult() != null &&
+            PilotState.GetInt("Options.Bias") == -2, "mismatched value cannot undo");
+        PilotState.InitializePreview();
+        Click("偏向性能");
+        Check(PilotState.Send(new { ChargeLimit = 101 }).GetAwaiter().GetResult() != null && undo.Visible,
+            "rejected edit does not replace prior undo");
+        Click("撤销最近设置");
+        Check(PilotState.GetInt("Options.Bias") == 0 && !undo.Visible, "undo after failed request");
+        Check(PilotState.Send(new { BoostMinutes = 5 }).GetAwaiter().GetResult() == null && !undo.Visible, "boost never enters settings undo");
         PilotState.Demo(80, 70);
         Check(PilotState.Send(new { Bias = 2 }).GetAwaiter().GetResult() != null, "incomplete preview");
         PilotState.InitializePreview();
         PilotState.Notify("");
     }
+    static void TrailTests()
+    {
+        PilotState.InitializePreview();
+        var trail = PilotState.Trail;
+        trail.Clear();
+        var moment = new DateTimeOffset(2026, 12, 28, 22, 35, 0, TimeSpan.FromHours(8));
+        void Observe(DateTimeOffset time)
+        {
+            PilotState.Data["UpdatedAt"] = time.ToString("O");
+            trail.Observe();
+        }
+        DecisionTrail.Entry Last() => trail.Entries[^1];
+        PilotState.Data["Diagnostics"]!["PptReadUtc"] = moment.ToString("O");
+        PilotState.Data["Diagnostics"]!["PptMatched"] = true;
+        PilotState.Data["Sensors"]!["SampledUtc"] = moment.ToString("O");
+        Observe(moment);
+        Check(trail.Entries.Count == 1 && Last().Connection && Last().Response.Contains("上限一致") &&
+            Last().Response.Contains("+08:00"), "initial observation with measured time");
+        var other = moment.ToOffset(TimeSpan.FromHours(-5));
+        PilotState.Data["CpuBusyPercent"] = 91;
+        Observe(other);
+        Check(trail.Entries.Count == 1, "load alone and time zone alone do not duplicate decisions");
+        PilotState.Data["Category"] = "video";
+        Observe(other.AddSeconds(1));
+        Check(!Last().Connection && Last().Time.Offset == other.Offset && Last().Load.Contains("91%"), "entry preserves source offset");
+        Observe(other.AddSeconds(19));
+        Check(!Last().Connection && Last().Response.Contains("过期"), "at most 18 seconds of observation gap");
+        Observe(other.AddSeconds(38));
+        Check(Last().Connection && Last().Source.Contains("间隔过长"), "gap boundary");
+        Observe(other.AddSeconds(11));
+        Check(Last().Connection && Last().Source.Contains("回退"), "backward clock boundary");
+        PilotState.Data["InstanceId"] = Guid.NewGuid().ToString("D");
+        PilotState.Data["ConfigRevision"] = 12;
+        Observe(other.AddSeconds(12));
+        Check(Last().Connection && Last().Source.Contains("服务实例变化") && !Last().Setting, "restart separates revisions");
+        var snapshot = PilotState.Data.ToJsonString();
+        int count = trail.Entries.Count;
+        CallStatic("SetUnavailable", SnapshotAgeState.Stale, null!);
+        CallStatic("SetUnavailable", SnapshotAgeState.Missing, null!);
+        Check(trail.Entries.Count == count + 1 && Last().Connection && Last().Source.Contains("过期"), "disconnect only once");
+        foreach (var field in JsonNode.Parse(snapshot)!.AsObject())
+            PilotState.Data[field.Key] = field.Value == null ? null : JsonNode.Parse(field.Value.ToJsonString());
+        Observe(other.AddSeconds(13));
+        Check(Last().Connection && Last().Source.Contains("重新连接"), "same instance reconnect");
+        PilotState.Data["Options"]!.AsObject().Remove("Mode");
+        PilotState.Data["Diagnostics"]!["PptReadUtc"] = other.AddMinutes(10).ToString("O");
+        Observe(other.AddSeconds(14));
+        Check(Last().Intent.Contains("待确认") && Last().Response.Contains("待校验"), "missing mode and future limits");
+        for (int i = 0; i < 60; i++)
+        {
+            PilotState.Data["ConfigRevision"] = 100 + i;
+            Observe(other.AddSeconds(15 + i));
+        }
+        Check(trail.Entries.Count == 48 && trail.Entries[0].Time == other.AddSeconds(27) &&
+            trail.Entries.All(e => e.Setting && !e.Connection), "bounded observations ordered by arrival");
+        PilotState.InitializePreview();
+    }
+
     static void ProtocolTests()
     {
         Guid instance = Guid.NewGuid(), request = Guid.NewGuid();
@@ -679,14 +894,17 @@ internal static class Inspect
         state["LastCommand"]!["Ok"] = false;
         Check(Receive()?.Error != null, "rejected");
         state["LastCommand"]!["Ok"] = true;
-        state["LastCommand"]!["RequestId"] = Guid.NewGuid();
+        state["LastCommand"]!["RequestId"] = Guid.NewGuid().ToString("D");
         Check(Receive()?.Error != null, "other request");
-        state["InstanceId"] = Guid.NewGuid();
+        state["InstanceId"] = Guid.NewGuid().ToString("D");
         Check(Receive()?.Error?.Contains("重启") == true, "new service instance");
         data["Diagnostics"]!["PptMatched"] = true;
         data["Diagnostics"]!["PptReadUtc"] = DateTime.UtcNow.AddSeconds(-31).ToString("O");
         Check(Readings.PptStatus.Contains("过期"), "expired PPT");
         data["WifiSsid"] = "do-not-export";
+        data["Decision"] = "do-not-export";
+        data["Category"] = "do-not-export";
+        PilotState.Trail.Observe();
         data["LastAction"] = "do-not-export";
         data["AppId"] = "do-not-export";
         data["Diagnostics"]!["ProbeVersion"] = "do-not-export";
@@ -695,7 +913,7 @@ internal static class Inspect
         byte[] bytes = LocalReport.Create();
         Check(bytes.Length < 65536 && !System.Text.Encoding.UTF8.GetString(bytes).Contains("do-not-export"), "white list report");
         var exported = JsonNode.Parse(bytes)!;
-        Check(exported["Trend"]!.AsArray().Count == 28, "trend count");
+        Check(exported["Trend"]!.AsArray().Count == 28 && exported["Channel"]!.ToString() == "simulation", "trend count and simulation channel");
         Check(exported["SlowLimitW"]!.GetValue<double>() == 15 && exported["FastLimitW"]!.GetValue<double>() == 22, "limits in diagnostic export");
         File.WriteAllBytes(Path.Combine(path, "synthetic-report.json"), bytes);
         PilotState.InitializePreview();
@@ -962,7 +1180,7 @@ internal static class Inspect
             if (args.Length > 2 && args[2] == "stress") Stress();
             else if (args.Length > 2 && args[2] == "lifecycle") Lifecycle();
             else if (args.Length > 2 && args[2] == "menu") { MenuTests(); ProtocolTests(); }
-            else { TestWindow(true); TestWindow(false); Widget(); SourceTests(); DeliveryTests(); ProtocolTests(); MenuTests(); }
+            else { TestWindow(true); TestWindow(false); Widget(); SourceTests(); DeliveryTests(); TrailTests(); ProtocolTests(); MenuTests(); }
         }
         catch (Exception ex) { failures.Add(ex.ToString()); }
         File.WriteAllLines(Path.Combine(path, "checks.txt"), checks);

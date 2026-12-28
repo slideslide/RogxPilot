@@ -88,8 +88,12 @@ internal sealed class CenterForm : Form
     private FlowLayoutPanel? _clearConfirm;
     private Button? _clearAsk;
     private string? _clearingApp;
+    private enum ClearTarget { Application, Power, Trail }
+    private Action? _refreshTrail;
     private readonly List<(int Minutes, Button Button)> _boostButtons = new();
-    private readonly Dictionary<string, int> _sceneBefore = new();
+    private FlowLayoutPanel? _undoRow;
+    private OrbitButton? _undoSetting;
+    private Label? _undoLabel;
     private int _loadedBias;
     private readonly record struct EditorValues(string Tier, int Minutes, int Charge, int Refresh, int Fps);
     private EditorValues? _lastEditors;
@@ -122,6 +126,7 @@ internal sealed class CenterForm : Form
     private static readonly string[] Categories = { "auto", "game", "video", "browser", "development", "remote", "office", "other" };
     private readonly Label _sceneCaption = Style.Label("", 9, false, Style.Dim);
     private readonly HistoryGraph _historyGraph = new() { Height = 176, Dock = DockStyle.Top, Margin = new Padding(4, 8, 4, 12) };
+    private bool _compactGrid;
     private readonly DataGridView _coreGrid = new()
     {
         Dock = DockStyle.Top, Height = 330, ReadOnly = true, AllowUserToAddRows = false,
@@ -182,6 +187,12 @@ internal sealed class CenterForm : Form
         _coreGrid.ScrollBars = ScrollBars.None;
         _coreGrid.DefaultCellStyle.Padding = new Padding(3, 4, 3, 4);
         _coreGrid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize;
+        _coreGrid.ColumnHeadersDefaultCellStyle.WrapMode = DataGridViewTriState.False;
+        _coreGrid.AllowUserToResizeColumns = false;
+        _coreGrid.ClientSizeChanged += (_, _) =>
+        {
+            if (_coreGrid.Columns.Count == 5 && _compactGrid != UseCompactGrid) RefreshCoreGrid();
+        };
         Eclipse.DarkScroll(_coreGrid);
         Disposed += (_, _) => _scene.Dispose();
         ReadInitialOptions();
@@ -585,11 +596,11 @@ internal sealed class CenterForm : Form
         else _detailsButton?.Focus();
     }
 
-    private OrbitButton Symbol(OrbitGlyph glyph, string title, Action handler)
+    private OrbitButton Symbol(OrbitGlyph glyph, string title, Action? handler = null)
     {
         var button = new OrbitButton(glyph, title) { Size = new Size(44, 44) };
         _quickTips.SetToolTip(button, title);
-        button.Click += (_, _) => handler();
+        if (handler != null) button.Click += (_, _) => handler();
         return button;
     }
 
@@ -700,10 +711,15 @@ internal sealed class CenterForm : Form
         _clearingApp = null;
     }
 
-    private void AddClear(FlowLayoutPanel card, bool application)
+    private void AddClear(FlowLayoutPanel card, ClearTarget target)
     {
+        bool application = target == ClearTarget.Application;
+        bool trail = target == ClearTarget.Trail;
         var confirm = new FlowLayoutPanel { AutoSize = true, WrapContents = true, Visible = false };
-        string title = application ? "删除此应用的学习记录" : "清除放电历史";
+        string title = target switch
+        {
+            ClearTarget.Application => "删除此应用的学习记录", ClearTarget.Trail => "清除调度记录", _ => "清除放电历史"
+        };
         OrbitButton? ask = null;
         ask = Symbol(OrbitGlyph.Trash, title, () =>
         {
@@ -714,7 +730,11 @@ internal sealed class CenterForm : Form
             confirm.Visible = true;
             confirm.Controls[1].Focus();
         });
-        var warning = Style.Label(application ? "删除此应用的任务和帧样本，并取消计量？" : "清除本轮放电历史？", 9, false, Style.Amber);
+        var warning = Style.Label(target switch
+        {
+            ClearTarget.Application => "删除此应用的任务和帧样本，并取消计量？",
+            ClearTarget.Trail => "清除客户端本次观察到的调度记录？", _ => "清除本轮放电历史？"
+        }, 9, false, Style.Amber);
         confirm.Controls.Add(warning);
         confirm.SetFlowBreak(warning, true);
         confirm.Controls.Add(Style.Button("取消", () => DismissClear(true)));
@@ -722,7 +742,12 @@ internal sealed class CenterForm : Form
         {
             string? appId = _clearingApp;
             DismissClear(true);
-            if (!application) Style.Send(new { ClearChart = true });
+            if (trail)
+            {
+                PilotState.Trail.Clear();
+                PilotState.Notify("已清除本次调度记录");
+            }
+            else if (!application) Style.Send(new { ClearChart = true });
             else if (appId != null && appId == PilotState.Get("AppId")) Style.Send(new { ForgetApp = appId });
             else PilotState.Notify("当前应用已切换，请重新选择", true);
         }));
@@ -734,11 +759,11 @@ internal sealed class CenterForm : Form
                 () => HasApp() && Node("Options.PausedApps") is JsonArray);
             card.Controls.Add(Row("此应用记录", pause, ask));
         }
-        else card.Controls.Add(Row("历史记录", ask));
+        else card.Controls.Add(Row(trail ? "本次记录" : "历史记录", ask));
         card.Controls.Add(confirm);
         _syncActions.Add((ask, writable =>
         {
-            ask.Enabled = writable && !PilotClient.Legacy && (application
+            ask.Enabled = trail ? PilotState.Trail.Entries.Count > 0 : writable && !PilotClient.Legacy && (application
                 ? IsAppId(PilotState.Get("AppId", "")) && Node("Diagnostics.Learning") is JsonObject
                 : Node("History") is JsonArray { Count: > 0 });
             if (_clearConfirm == confirm && (!ask.Enabled || application && _clearingApp != PilotState.Get("AppId")))
@@ -760,7 +785,7 @@ internal sealed class CenterForm : Form
         current.Controls.Add(Row("纠正分类", _category, Option(OrbitGlyph.Check, "保存分类", () => false,
             () => SendFeedback(Categories[_category.SelectedIndex]), HasApp)));
         AddLive(current, "Evidence", "本机样本");
-        AddClear(current, true);
+        AddClear(current, ClearTarget.Application);
         page.Controls.Add(current);
 
         var placement = Card("调度");
@@ -820,6 +845,67 @@ internal sealed class CenterForm : Form
         page.Controls.Add(tasks);
         return page;
     }
+    private Control TrailCard()
+    {
+        var card = Card("调度变化 · 本次观察");
+        var filter = new ChoiceButton { Width = 122 };
+        filter.Items.AddRange(new object[] { "全部", "设置", "保护", "连接" });
+        filter.SelectedIndex = 0;
+        DecisionTrail.Entry? selected = null, lastSeen = null;
+        bool initialized = false;
+        var earlier = Symbol(OrbitGlyph.Back, "上一条变化");
+        var later = Symbol(OrbitGlyph.Forward, "下一条变化");
+        var latest = Symbol(OrbitGlyph.Clock, "跟随最新变化");
+        earlier.Click += (_, _) => ShowEntry(-1);
+        later.Click += (_, _) => ShowEntry(1);
+        latest.Click += (_, _) => Follow();
+        card.Controls.Add(Row("筛选记录", filter, earlier, later, latest));
+        AddLive(card, "TrailTime", "记录时间");
+        AddLive(card, "TrailSource", "触发与环境");
+        AddLive(card, "TrailLoad", "当时负载");
+        AddLive(card, "TrailIntent", "调度偏好");
+        AddLive(card, "TrailResult", "决策与限制");
+        AddLive(card, "TrailResponse", "当时回读");
+        AddClear(card, ClearTarget.Trail);
+        filter.SelectedIndexChanged += (_, _) => Follow();
+        _refreshTrail = () =>
+        {
+            if (!initialized || !ReferenceEquals(lastSeen, PilotState.Trail.Entries.LastOrDefault())) ShowEntry(0);
+        };
+        return card;
+
+        void Follow()
+        {
+            selected = null;
+            ShowEntry(0);
+        }
+
+        void ShowEntry(int move)
+        {
+            initialized = true;
+            lastSeen = PilotState.Trail.Entries.LastOrDefault();
+            var entries = PilotState.Trail.Entries.Where(item => filter.SelectedIndex switch
+            {
+                1 => item.Setting, 2 => item.Protection, 3 => item.Connection, _ => true
+            }).ToList();
+            int pos = selected == null ? entries.Count - 1 : entries.FindIndex(x => ReferenceEquals(selected, x));
+            if (pos < 0 && entries.Count > 0) pos = 0;
+            if (pos >= 0) pos = Math.Clamp(pos + move, 0, entries.Count - 1);
+            var entry = pos < 0 ? null : entries[pos];
+            selected = pos == entries.Count - 1 ? null : entry;
+            earlier.Enabled = pos > 0;
+            later.Enabled = selected != null;
+            latest.Selected = selected == null && entry != null;
+            latest.Enabled = entry != null;
+            Set("TrailTime", entry == null ? "暂无匹配的记录" : $"{entry.Time:MM-dd HH:mm:ss zzz} · {pos + 1} / {entries.Count}");
+            Set("TrailSource", entry?.Source ?? "—");
+            Set("TrailLoad", entry?.Load ?? "—");
+            Set("TrailIntent", entry?.Intent ?? "—");
+            Set("TrailResult", entry?.Result ?? "—");
+            Set("TrailResponse", entry?.Response ?? "—");
+        }
+    }
+
     private Control BuildDiagnostics()
     {
         var page = Page();
@@ -827,7 +913,7 @@ internal sealed class CenterForm : Form
         AddLive(history, "HistorySummary", "样本概况");
         _historyGraph.MinimumSize = new Size(0, 176);
         history.Controls.Add(_historyGraph);
-        AddClear(history, false);
+        AddClear(history, ClearTarget.Power);
         page.Controls.Add(history);
 
         var cores = Card("逐核 CO 与休眠驻留率");
@@ -837,6 +923,7 @@ internal sealed class CenterForm : Form
         gridHost.Controls.Add(_coreGrid);
         cores.Controls.Add(gridHost);
         page.Controls.Add(cores);
+        page.Controls.Add(TrailCard());
 
         var details = Card("硬件、帧源与回退诊断");
         foreach (string key in new[] { "Wake", "Telemetry", "FrameStatus", "FrameDecision", "Ccd", "Thermal", "Blocked", "Services", "Action" })
@@ -914,8 +1001,8 @@ internal sealed class CenterForm : Form
             int titleWidth = TextRenderer.MeasureText(AccessibleName, Font, Size.Empty,
                 TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width;
             int left = Math.Max(column, titleWidth) + U(11);
-            bool stack = width - left < U(95);
-            int top = U(9) + (stack ? Font.Height + U(4) : 0);
+            bool stack = width - left < U(200);
+            int top = U(9) + (stack ? Font.Height + U(2) : 0);
             Padding = new Padding(stack ? U(2) : left, top, U(3), U(7));
             MaximumSize = new Size(width, 0);
             MinimumSize = new Size(Math.Min(width, titleWidth + U(5)), 0);
@@ -960,7 +1047,31 @@ internal sealed class CenterForm : Form
             AddLive(mode, "Decision", "调度原因");
             AddLive(mode, "Owner", "控制权");
         }
+        _undoSetting = Symbol(OrbitGlyph.Reset, "撤销最近设置", UndoSetting);
+        _undoLabel = Style.Label("", 10, false, Style.Dim);
+        _undoLabel.Cursor = Cursors.Hand;
+        _undoLabel.Click += (_, _) => _undoSetting.PerformClick();
+        _undoRow = Row("改回", _undoSetting, _undoLabel);
+        _undoRow.Visible = false;
+        mode.Controls.Add(_undoRow);
         return mode;
+    }
+
+    private async void UndoSetting()
+    {
+        if (_undoSetting?.Tag is SettingUndo saved) await PilotState.RestoreSetting(saved);
+    }
+
+    private void RefreshUndo(bool writable)
+    {
+        if (_undoRow == null || _undoSetting == null || _undoLabel == null) return;
+        _undoSetting.Enabled = writable;
+        if (PilotState.Sending) return;
+        var saved = PilotState.Undo.Get();
+        _undoSetting.Tag = saved;
+        _undoSetting.AccessibleDescription = saved?.Description;
+        _undoLabel.Text = saved?.Description ?? "";
+        _undoRow.Visible = saved != null;
     }
 
     private FlowLayoutPanel BoostRow()
@@ -1136,7 +1247,6 @@ internal sealed class CenterForm : Form
         int next = (int)_sceneBias.Value;
         if (next == original) { PilotState.Notify("当前已是该偏好"); return; }
         if (await PilotState.Send(new { Scene = scene, SceneBias = next }) != null || IsDisposed) return;
-        _sceneBefore[scene] = original;
         if (Equals(_scene.SelectedItem, scene)) _loadedBias = next;
         RefreshSceneCaption();
     }
@@ -1144,11 +1254,11 @@ internal sealed class CenterForm : Form
     private async void UndoScene()
     {
         string scene = _scene.SelectedItem?.ToString() ?? Scenes[0];
-        if (!_sceneBefore.TryGetValue(scene, out int old)) return;
+        var saved = PilotState.Undo.Get(scene);
+        if (saved == null || !ReferenceEquals(saved, _undoScene?.Tag)) return;
         if (_loadedBias != GetInt("Options.SceneBiases." + scene, 0)) { PilotState.Notify("请先核对最新场景值", true); return; }
-        if (await PilotState.Send(new { Scene = scene, SceneBias = old }) != null || IsDisposed) return;
-        _sceneBefore.Remove(scene);
-        if (Equals(_scene.SelectedItem, scene)) _sceneBias.Value = _loadedBias = old;
+        if (await PilotState.RestoreSetting(saved) != null || IsDisposed) return;
+        if (Equals(_scene.SelectedItem, scene)) LoadSelectedSceneBias();
         RefreshSceneCaption();
     }
 
@@ -1156,7 +1266,13 @@ internal sealed class CenterForm : Form
     {
         string scene = _scene.SelectedItem?.ToString() ?? Scenes[0];
         foreach (var pair in _sceneButtons) pair.Value.Selected = pair.Key == scene;
-        if (_undoScene != null) _undoScene.Enabled = PilotClient.Writable && !PilotState.Sending && _sceneBefore.ContainsKey(scene);
+        if (_undoScene != null)
+        {
+            var saved = PilotState.Undo.Get(scene);
+            _undoScene.Tag = saved;
+            _undoScene.Enabled = saved != null;
+            _undoScene.AccessibleDescription = saved?.Description;
+        }
         _sceneCaption.Text = Readings.Connected ? $"{SceneTitle(scene)}    /    已存 {PilotState.Get("Options.SceneBiases." + scene, "0")}" : "等待场景设置";
         if (_quick || _selectedPage != 2) return;
         string path = "Diagnostics.SceneProfiles." + scene;
@@ -1251,12 +1367,7 @@ internal sealed class CenterForm : Form
     private static string OwnerStatus => OwnerName + (GetBool("ProfileAccepted", false) ? " · 配置已接受" : " · 未确认写入");
     private static string ChargeLimit => Readings.Value("Diagnostics.ChargeLimit") is double chargeLimit && chargeLimit is >= 50 and <= 100 ? $"充电上限 {chargeLimit:0}%" : "充电上限待确认";
 
-    private static string Decision()
-    {
-        string decision = Get("Decision", "等待守护进程状态");
-        if (decision.StartsWith("帧时间反馈")) decision = "帧时间反馈 · " + Readings.Tier(Get("LoadTier"));
-        return decision;
-    }
+    private static string Decision() => Readings.Decision;
 
     private void ShowCurrentScene()
     {
@@ -1302,12 +1413,11 @@ internal sealed class CenterForm : Form
         Set("Connection", Readings.Connected && !PilotClient.Writable ? "只读 · 控制接口不兼容或不可用" : PilotState.SnapshotStatus, Style.Fg);
         Set("Updated", stamp, Style.Dim);
         Set("Decision", decision + " · " + CategoryName(Get("Category")), Style.Fg);
-        string mode = Get("Options.Mode", "auto");
-        bool enabled = GetBool("Options.Enabled", true);
-        Set("Mode", !Readings.Connected ? "等待状态" : !enabled ? "暂停自动调档" : mode == "manual" ? "手动档" : "自动控制", enabled ? Style.Fg : Style.Amber);
+        Set("Mode", Readings.Connected ? Readings.ModeLabel : "等待状态",
+            Readings.ControlMode is "manual" or "auto" ? Style.Fg : Style.Amber);
         ShowCurrentScene();
         Set("Owner", OwnerStatus);
-        Set("Tier", TierName(Get("LoadTier", "未知")));
+        Set("Tier", Readings.Tier(Get("LoadTier")));
         Set("Profile", $"PPT {Get("AppliedPpt", "待确认")} · EPP {Get("TargetEpp")}");
         Set("CoStatus", $"{CoreConfig} · {Readings.CoStatus}");
         Set("Input", $"{InputKindName(Get("InputKind"))} · {IdleTime}");
@@ -1345,8 +1455,8 @@ internal sealed class CenterForm : Form
     private void RefreshControls(bool writable)
     {
         SyncEditors();
-        string mode = Get("Options.Mode", "auto");
-        bool enabled = GetBool("Options.Enabled", true);
+        RefreshUndo(writable);
+        string mode = Readings.ControlMode;
         int bias = GetInt("Options.Bias", int.MinValue);
         foreach (var pair in _biasButtons)
         {
@@ -1355,10 +1465,10 @@ internal sealed class CenterForm : Form
         }
         foreach (var pair in _modes)
         {
-            pair.Value.Selected = Readings.Connected && pair.Key == (enabled ? mode : "pause");
+            pair.Value.Selected = pair.Key == mode;
             pair.Value.Enabled = writable;
         }
-        Set("ControlMode", !Readings.Connected ? "等待状态" : $"{(!enabled ? "暂停" : mode == "manual" ? "手动" : "自动")} · {Readings.Tier(Get("LoadTier"))} · {Readings.Supply}");
+        Set("ControlMode", !Readings.Connected ? "等待状态" : $"{Readings.ModeLabel} · {Readings.Tier(Get("LoadTier"))} · {Readings.Supply}");
         Set("RefreshStatus", Readings.Value("Diagnostics.DisplayHz") is double hz && hz is >= 20 and <= 500
             ? $"{hz:0} Hz" : "等待读取显示器");
         string cap = ChargeLimit;
@@ -1419,6 +1529,7 @@ internal sealed class CenterForm : Form
         if (_rollbackAsk != null) _rollbackAsk.Enabled = writable;
         if (!writable && _rollbackConfirm != null) _rollbackConfirm.Visible = false;
         Set("HistorySummary", HistorySummaryText());
+        _refreshTrail?.Invoke();
         Set("CoStatus", $"{CoreConfig} · {Readings.CoStatus}");
         Set("Telemetry", TelemetrySummary(Get("Telemetry", "")));
         Set("Ccd", CoreProfileSummary(Node("Diagnostics.CoreProfile")));
@@ -1491,12 +1602,7 @@ internal sealed class CenterForm : Form
     {
         "true" or "1" => "开启", "false" or "0" => "关闭", _ => "待确认"
     };
-    private static string CategoryName(string? category) => category switch
-    {
-        "game" => "游戏", "video" => "视频", "browser" => "浏览器",
-        "development" => "开发", "remote" => "远程", "office" => "办公",
-        "other" => "其他", _ => "分类未知"
-    };
+    private static string CategoryName(string? category) => Readings.CategoryName(category);
 
     private static string InputKindName(string? inputKind) => inputKind switch
     {
@@ -1559,13 +1665,13 @@ internal sealed class CenterForm : Form
         string tier = decision["Suggested"]?.ToString() ?? "";
         string reason = decision["Reason"]?.ToString() ?? "";
         if (tier.Length == 0) return reason.Length == 0 ? "暂无帧时间控制建议" : SafeReason(reason);
-        return $"建议档位 {TierName(tier)} · {SafeReason(reason)}";
+        return $"建议档位 {Readings.Tier(tier)} · {SafeReason(reason)}";
     }
 
     private static string CoreProfileSummary(JsonNode? node)
     {
         if (node is not JsonObject profile || profile["Cores"] is not JsonArray cores) return "双 CCD 画像尚未完成";
-        int stable = cores.OfType<JsonObject>().Count(core => core["Stable"]?.ToString() == "true");
+        int stable = cores.OfType<JsonObject>().Count(core => core["Stable"] is JsonValue item && item.TryGetValue<bool>(out var ok) && ok);
         return stable == 0 ? "画像样本不足，暂不建议迁移" : $"16 核画像 · {stable} 个核心达到稳定门槛";
     }
 
@@ -1641,20 +1747,35 @@ internal sealed class CenterForm : Form
     private static string SourceLabel(string source) => source switch { "AC" => "交流", "PD" => "USB-C PD", _ => "电池" };
     private static string LidLabel(string lid) => lid == "Open" ? "开盖" : "合盖";
     private static string SceneTitle(string scene) =>
-        $"{(scene.StartsWith("Home_", StringComparison.Ordinal) ? "在家" : "离家")} · {SourceLabel(scene.Split('_')[1])} · {LidLabel(scene.Split('_')[2])}";
+        $"{(scene.StartsWith("Home_", StringComparison.Ordinal) ? "在家" : "外出")} · {SourceLabel(scene.Split('_')[1])} · {LidLabel(scene.Split('_')[2])}";
+
+    private bool UseCompactGrid => _coreGrid.ClientSize.Width < UiScale.Units(this, 600);
 
     private void RefreshCoreGrid()
     {
         bool initializing = _coreGrid.Columns.Count == 0;
+        bool resize = initializing || _compactGrid != UseCompactGrid;
+        _compactGrid = UseCompactGrid;
         if (initializing)
         {
             _coreGrid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.None;
-            _coreGrid.Columns.Add("Core", "核心");
-            _coreGrid.Columns.Add("Co", "CO 请求");
-            _coreGrid.Columns.Add("Cc6", "CC6 驻留");
-            _coreGrid.Columns.Add("Power", "核心功率");
-            _coreGrid.Columns.Add("Profile", "画像状态");
-            foreach (DataGridViewColumn column in _coreGrid.Columns) column.SortMode = DataGridViewColumnSortMode.NotSortable;
+            foreach (string name in new[] { "Core", "Co", "Cc6", "Power", "Profile" })
+            {
+                int index = _coreGrid.Columns.Add(name, "");
+                _coreGrid.Columns[index].SortMode = DataGridViewColumnSortMode.NotSortable;
+            }
+            _coreGrid.Columns[4].DefaultCellStyle.WrapMode = DataGridViewTriState.True;
+        }
+        if (resize)
+        {
+            string[] headers = _compactGrid ? new[] { "核心", "CO", "CC6", "功率 W", "画像" }
+                                            : new[] { "核心", "CO 请求", "CC6 驻留", "核心功率", "画像状态" };
+            int[] weights = _compactGrid ? new[] { 18, 14, 23, 24, 21 } : new[] { 16, 18, 20, 21, 25 };
+            for (int i = 0; i < headers.Length; i++)
+            {
+                _coreGrid.Columns[i].HeaderText = headers[i];
+                _coreGrid.Columns[i].FillWeight = weights[i];
+            }
         }
         int first = Math.Max(0, _coreGrid.FirstDisplayedScrollingRowIndex);
         int previous = _coreGrid.CurrentRow?.Index ?? -1;
@@ -1668,10 +1789,13 @@ internal sealed class CenterForm : Form
         for (int i = 0; i < size; i++)
         {
             JsonObject? score = scores?.OfType<JsonObject>().FirstOrDefault(core => Readings.Number(core["Core"]) == i);
-            string profile = score == null ? "—" : $"CCD{score["Ccd"]} · {(score["Stable"]?.ToString() == "true" ? "候选" : "排除")}";
+            string profile = "—";
+            if (score?["Stable"] is JsonValue status && status.TryGetValue<bool>(out var stable) &&
+                Readings.Number(score["Ccd"]) is double ccd && ccd is 0 or 1)
+                profile = $"CCD{ccd}{(_compactGrid ? Environment.NewLine : " · ")}{(stable ? "候选" : "排除")}";
             string Format(JsonArray? data, string format, string suffix = "") => data != null && i < data.Count && Readings.Number(data[i]) is double n
                 ? n.ToString(format) + suffix : "—";
-            var row = new[] { count == 0 ? "—" : $"C{i:00}", Format(offsets, "0"), Format(cc6, "0.0", "%"), Format(power, "0.000", " W"), profile };
+            var row = new[] { count == 0 ? "—" : $"C{i:00}", Format(offsets, "0"), Format(cc6, "0.0", "%"), Format(power, "0.000", _compactGrid ? "" : " W"), profile };
             for (int col = 0; col < row.Length; col++)
                 if (!Equals(_coreGrid[col, i].Value, row[col])) _coreGrid[col, i].Value = row[col];
         }
