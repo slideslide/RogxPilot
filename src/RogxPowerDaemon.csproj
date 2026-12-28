@@ -10,9 +10,12 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>false</SelfContained>
     <AssemblyName>RogxPowerDaemon</AssemblyName>
+    <FileVersion>3.0.1</FileVersion>
+    <InformationalVersion>3.0.1</InformationalVersion>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../modules/Efficiency.cs;../modules/Endurance.cs" />
-    <PackageReference Include="System.Management" Version="7.0.0" />
+    <PackageReference Include="System.Management" Version="7.0.0" Condition="'$(RogxManagementPath)' == ''" />
+    <Reference Include="System.Management" HintPath="$(RogxManagementPath)" Condition="'$(RogxManagementPath)' != ''" />
   </ItemGroup>
 </Project>

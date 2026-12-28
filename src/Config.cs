@@ -151,30 +151,41 @@ public sealed class DaemonConfig
         Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
     };
 
-    public static DaemonConfig LoadOrCreate(string path)
+    public static DaemonConfig Load(string path)
     {
-        try
+        var cfg = JsonSerializer.Deserialize<DaemonConfig>(File.ReadAllText(path), JsonOpts)
+            ?? throw new InvalidDataException("配置为空");
+        if (cfg.Scenarios == null || cfg.Scenarios.Count == 0) throw new InvalidDataException("缺少场景");
+        // Older configurations use the AC profile when the corresponding PD entry is absent.
+        foreach (string key in BuildDefaultScenarios().Keys)
         {
-            if (File.Exists(path))
-            {
-                var cfg = JsonSerializer.Deserialize<DaemonConfig>(File.ReadAllText(path), JsonOpts);
-                if (cfg != null)
-                {
-                    if (cfg.Scenarios == null || cfg.Scenarios.Count == 0)
-                        cfg.Scenarios = BuildDefaultScenarios();
-                    return cfg;
-                }
-            }
+            if (!cfg.Scenarios.TryGetValue(key, out var profile) && key.Contains("_PD_")) continue;
+            if (profile == null) throw new InvalidDataException($"缺少场景 · {key}");
+            if (profile.PerfMode is < 0 or > 2 || profile.Epp is < 0 or > 100 ||
+                profile.LidAction is < 0 or > 1 || profile.StandbyIdleSec < 0 || profile.BoostMode is < 0 or > 6 ||
+                profile.SplW is < 10 or > 93 || profile.SpptW is < 10 or > 93 || profile.FpptW is < 10 or > 93 ||
+                profile.CoAll is < -40 or > 0 || !Guid.TryParse(profile.PowerSchemeGuid, out _) ||
+                !Guid.TryParse(profile.OverlayGuid, out _)) throw new InvalidDataException($"场景配置有误 · {key}");
         }
-        catch (Exception ex)
-        {
-            Logger.Warn($"Failed to load config {path}, using defaults: {ex.Message}");
-        }
-        var def = new DaemonConfig();
-        Save(path, def);
-        return def;
+        if (cfg.OpenCoreOffsets is { Length: > 0 } offsets && (offsets.Length != 16 || offsets.Any(n => n is < -35 or > 0)))
+            throw new InvalidDataException("逐核配置有误");
+        if (cfg.ManagedAcServices == null || cfg.ManagedAcProcesses == null || cfg.ManagedAcServices.Any(string.IsNullOrWhiteSpace)
+            || cfg.ManagedAcProcesses.Any(string.IsNullOrWhiteSpace)) throw new InvalidDataException("接管配置有误");
+        if (cfg.AwayLidClosedSleepSeconds < 0 || cfg.AcIdleCloseSeconds < 0 || cfg.WakeGraceSeconds < 0)
+            throw new InvalidDataException("等待时间有误");
+        return cfg;
     }
 
+    public static DaemonConfig LoadOrCreate(string path)
+    {
+        if (File.Exists(path)) return Load(path);
+        var defaults = new DaemonConfig();
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
+        // A concurrent creator keeps ownership. Never overwrite a damaged or newly created profile.
+        using var output = new FileStream(path, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+        JsonSerializer.Serialize(output, defaults, JsonOpts);
+        return defaults;
+    }
     public static void Save(string path, DaemonConfig cfg)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);

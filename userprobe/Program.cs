@@ -10,13 +10,29 @@ using Microsoft.Win32.SafeHandles;
 
 internal static class Program
 {
-public static async Task Main()
+private const string ProbeVersion = "3.0.1";
+private static readonly Guid ProbeBuild = typeof(Program).Assembly.ManifestModule.ModuleVersionId;
+private static readonly string ProbeRuntime = Environment.Version.ToString();
+
+public static async Task Main(string[] args)
 {
+if (args is ["--inspect-display", var output])
+{
+    using var file = new FileStream(output, FileMode.CreateNew, FileAccess.Write);
+    JsonSerializer.Serialize(file, InternalDisplay.Inspect());
+    return;
+}
+if (args.Length != 0) { Environment.ExitCode = 64; return; }
+var display = new InternalDisplay(LogStatus);
 const string statePath = @"C:\ProgramData\RogxPowerDaemon\state.json";
 var previousKey = "";
 var previousLaunchKey = "";
 var lastNonPilotAppId = "";
 var lastNonPilotCategory = "unknown";
+int taskPid = 0;
+long taskStartedUtc = 0;
+long appBuild = 0;
+long identityCheckedAt = 0;
 var previousInput = uint.MaxValue;
 int cachedForegroundPid = -1;
 string cachedExecutable = "";
@@ -31,7 +47,7 @@ using var qos = new BackgroundQoS();
 using var softPreference = new SoftPreference(LogStatus);
 AppDomain.CurrentDomain.ProcessExit += (_, _) => qos.Dispose();
 AppDomain.CurrentDomain.ProcessExit += (_, _) => softPreference.Dispose();
-AppDomain.CurrentDomain.ProcessExit += (_, _) => RestoreRefreshBaseline();
+AppDomain.CurrentDomain.ProcessExit += (_, _) => display.Release();
 AppDomain.CurrentDomain.UnhandledException += (_, eventArgs) => LogStatus($"Fatal probe error: {eventArgs.ExceptionObject}");
 
 using var instanceMutex = new Mutex(true, @"Local\RogxPower.UserProbe", out bool createdNew);
@@ -53,7 +69,7 @@ while (true)
     catch (UnauthorizedAccessException)
     {
         try { pipe?.Dispose(); } catch { }
-        RestoreRefreshBaseline();
+        display.Release();
         if (!pipeFailureLogged || Environment.TickCount64 - lastPipeFailureLog >= 60000)
         {
             LogStatus("Activity pipe temporarily unavailable (access denied)");
@@ -67,7 +83,7 @@ while (true)
     catch (IOException)
     {
         try { pipe?.Dispose(); } catch { }
-        RestoreRefreshBaseline();
+        display.Release();
         if (!pipeFailureLogged || Environment.TickCount64 - lastPipeFailureLog >= 60000)
         {
             LogStatus("Activity pipe temporarily unavailable (I/O failure)");
@@ -88,25 +104,43 @@ while (true)
         {
             refresh = ReadRefreshRequest(statePath);
             lastStateCheck = now;
-            ApplyRefresh(refresh);
+            display.Update(refresh?.RefreshHz, refresh?.Online == true);
         }
         uint idle = GetIdleMilliseconds();
         IntPtr window = GetForegroundWindow();
         GetWindowThreadProcessId(window, out uint pidValue);
         int pid = pidValue <= int.MaxValue ? (int)pidValue : 0;
+        bool reevaluate = pid != cachedForegroundPid || now - identityCheckedAt >= 10000;
+        if (reevaluate)
+        {
+            cachedForegroundPid = -1;
+            identityCheckedAt = now;
+        }
         string executable = GetExecutable(pid, ref cachedForegroundPid, ref cachedExecutable);
         bool pilot = IsControlSurface(window, executable);
-        string resolvedAppId = HashApp(executable);
-        string resolvedCategory = GetCategory(executable);
-        if (!pilot)
+        if (!pilot && (reevaluate || taskPid != pid))
         {
-            lastNonPilotAppId = resolvedAppId;
-            lastNonPilotCategory = resolvedCategory;
+            lastNonPilotAppId = HashApp(executable);
+            lastNonPilotCategory = GetCategory(executable);
+            taskPid = pid;
+            taskStartedUtc = 0;
+            appBuild = 0;
+            if (pid > 0 && lastNonPilotAppId.Length > 0)
+            {
+                try
+                {
+                    using var target = Process.GetProcessById(pid);
+                    taskStartedUtc = target.StartTime.ToUniversalTime().Ticks;
+                    if (Path.IsPathFullyQualified(executable) && !executable.StartsWith(@"\\", StringComparison.Ordinal))
+                        appBuild = File.GetLastWriteTimeUtc(executable).ToFileTimeUtc();
+                }
+                catch (Exception e) when (e is ArgumentException or InvalidOperationException or System.ComponentModel.Win32Exception or IOException or UnauthorizedAccessException) { }
+            }
         }
-        string appId = pilot ? lastNonPilotAppId : resolvedAppId;
-        string category = pilot ? lastNonPilotCategory : resolvedCategory;
+        string appId = lastNonPilotAppId;
+        string category = lastNonPilotCategory;
         int reportedPid = pilot ? 0 : pid;
-        string key = $"{reportedPid}:{appId}";
+        string key = $"{reportedPid}:{appId}:{taskStartedUtc}";
         bool launched = !pilot && key != previousKey && previousKey.Length > 0 && key != previousLaunchKey && pid > 0 && IsRecentProcess(pid);
         if (launched) previousLaunchKey = key;
         bool inputChanged = previousInput != uint.MaxValue && idle < previousInput;
@@ -120,8 +154,8 @@ while (true)
         previousInput = idle;
         previousKey = key;
         var message = new ProbeMessage(now, idle, kind, appId, category, reportedPid, launched,
-            IsFullscreen(window), critical);
-        if (now - lastQosCheck >= 2000)
+            IsFullscreen(window), critical, ProbeVersion, ProbeBuild, ProbeRuntime, display.Hz, display.SampleMs, display.Status, taskPid, taskStartedUtc, appBuild);
+        if (foregroundChanged || now - lastQosCheck >= 2000)
         {
             qos.Update(refresh?.EcoBackground == true, refresh?.Fresh == true, refresh?.Online == true,
                 refresh?.Open == true, refresh?.Owned == true, reportedPid);
@@ -152,7 +186,7 @@ while (true)
     }
     qos.Update(false, false, false, false, false, 0);
     softPreference.Update(false, false, false, 0, "", null);
-    RestoreRefreshBaseline();
+    display.Release();
     }
 }
 }
@@ -265,7 +299,9 @@ static bool IsFullscreen(IntPtr window)
 [StructLayout(LayoutKind.Sequential)] struct LastInputInfo { public uint Size; public uint Time; }
 [StructLayout(LayoutKind.Sequential)] struct Rect { public int Left, Top, Right, Bottom; }
 [StructLayout(LayoutKind.Sequential)] struct MonitorInfo { public int Size; public Rect Monitor, Work; public uint Flags; }
-record ProbeMessage(long SentAtMs, long IdleMs, string Kind, string AppId, string Category, int ProcessId, bool Launched, bool Fullscreen, bool BackgroundCritical);
+record ProbeMessage(long SentAtMs, long IdleMs, string Kind, string AppId, string Category, int ProcessId, bool Launched,
+    bool Fullscreen, bool BackgroundCritical, string ProbeVersion, Guid ProbeBuild, string ProbeRuntime,
+    int? DisplayHz, long? DisplaySampleMs, string DisplayStatus, int TaskProcessId, long TaskProcessStartedUtc, long AppBuild);
 
 [DllImport("user32.dll", SetLastError = true)] static extern bool GetLastInputInfo(ref LastInputInfo info);
 [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
@@ -289,96 +325,6 @@ static NamedPipeServerStream CreatePipe()
         PipeTransmissionMode.Byte, PipeOptions.Asynchronous, 4096, 4096, security);
 }
 
-static DisplayMode? _manualBaseline;
-static int _lastAppliedRefresh;
-
-static void ApplyRefresh(RefreshRequest? request)
-{
-    if (request is null || !request.Fresh || !request.Open || !request.Owned || request.RefreshHz < 0)
-    {
-        RestoreRefreshBaseline();
-        return;
-    }
-    if (request.RefreshHz == 0 && _lastAppliedRefresh == 0) return;
-    if (!TryGetUniqueInternalDisplay(out string device, out DevMode current)) return;
-    int desired = request.RefreshHz == 0 ? (request.Online ? 180 : 60) : request.RefreshHz;
-    if (request.RefreshHz != 0 && _manualBaseline is null)
-        _manualBaseline = new DisplayMode(device, current.PelsWidth, current.PelsHeight, current.DisplayFrequency);
-    int targetHz = request.RefreshHz == 0 ? desired : request.RefreshHz;
-    if (!TryFindMode(device, current.PelsWidth, current.PelsHeight, targetHz, out DevMode target)) return;
-    if (target.DisplayFrequency != current.DisplayFrequency || target.PelsWidth != current.PelsWidth || target.PelsHeight != current.PelsHeight)
-    {
-        int result = ChangeDisplaySettingsEx(device, ref target, IntPtr.Zero, 0, IntPtr.Zero);
-        if (result == 0) _lastAppliedRefresh = request.RefreshHz == 0 ? 0 : request.RefreshHz;
-        else LogStatus($"Refresh change to {targetHz} Hz failed with code {result}");
-    }
-    else _lastAppliedRefresh = request.RefreshHz;
-}
-
-static void RestoreRefreshBaseline()
-{
-    if (_lastAppliedRefresh == 0 || _manualBaseline is null || !TryGetUniqueInternalDisplay(out string device, out DevMode current)) return;
-    if (current.DisplayFrequency != _lastAppliedRefresh)
-    {
-        _lastAppliedRefresh = 0;
-        _manualBaseline = null;
-        LogStatus("Refresh restore skipped because the current mode changed independently");
-        return;
-    }
-    if (!TryFindMode(device, _manualBaseline.Width, _manualBaseline.Height, _manualBaseline.Frequency, out DevMode baseline)) return;
-    if (ChangeDisplaySettingsEx(device, ref baseline, IntPtr.Zero, 0, IntPtr.Zero) == 0)
-    {
-        _lastAppliedRefresh = 0;
-        _manualBaseline = null;
-        LogStatus("Refresh restored after stale or ineligible daemon state");
-    }
-}
-
-static bool TryGetUniqueInternalDisplay(out string device, out DevMode current)
-{
-    device = "";
-    current = NewDevMode();
-    if (GetDisplayConfigBufferSizes(2, out uint pathCount, out uint modeCount) != 0 || pathCount != 1 || modeCount == 0) return false;
-    var paths = new DisplayConfigPathInfo[pathCount];
-    var modes = new DisplayConfigModeInfo[modeCount];
-    if (QueryDisplayConfig(2, ref pathCount, paths, ref modeCount, modes, IntPtr.Zero) != 0 || pathCount != 1) return false;
-    var targetName = new DisplayConfigTargetDeviceName { Header = new DisplayConfigDeviceInfoHeader
-        { Type = 2, Size = Marshal.SizeOf<DisplayConfigTargetDeviceName>(), AdapterId = paths[0].Target.AdapterId, Id = paths[0].Target.Id } };
-    if (DisplayConfigGetDeviceInfo(ref targetName) != 0 || targetName.OutputTechnology != unchecked((int)0x80000000)) return false;
-    device = targetName.MonitorDevicePath;
-    // A single active internal target is required above. Its active GDI source is unique here.
-    var adapter = NewDisplayDevice();
-    for (uint index = 0; EnumDisplayDevices(null, index, ref adapter, 0); index++)
-    {
-        if ((adapter.StateFlags & 1) == 0) { adapter = NewDisplayDevice(); continue; }
-        string candidate = adapter.DeviceName;
-        var mode = NewDevMode();
-        if (EnumDisplaySettingsEx(candidate, uint.MaxValue, ref mode, 0))
-        {
-            device = candidate;
-            current = mode;
-            return true;
-        }
-        adapter = NewDisplayDevice();
-    }
-    return false;
-}
-
-static bool TryFindMode(string device, int width, int height, int hz, out DevMode mode)
-{
-    for (uint index = 0; index < 512; index++)
-    {
-        var candidate = NewDevMode();
-        if (!EnumDisplaySettingsEx(device, index, ref candidate, 0)) break;
-        if (candidate.PelsWidth == width && candidate.PelsHeight == height && candidate.DisplayFrequency == hz)
-        { mode = candidate; return true; }
-    }
-    mode = NewDevMode();
-    return false;
-}
-
-static DevMode NewDevMode() => new() { Size = (short)Marshal.SizeOf<DevMode>() };
-static DisplayDevice NewDisplayDevice() => new() { Size = Marshal.SizeOf<DisplayDevice>() };
 static void LogStatus(string message)
 {
     try
@@ -393,57 +339,74 @@ static void LogStatus(string message)
     catch { }
 }
 
+private static DaemonState? _cachedState;
+private static DateTime _lastModified;
+private static long _cachedAt;
+
 static RefreshRequest? ReadRefreshRequest(string path)
 {
     try
     {
-        var state = JsonSerializer.Deserialize<DaemonState>(File.ReadAllText(path));
-        if (state is null) return null;
-        DateTime now = DateTime.Now;
-        bool fresh = state.UpdatedAt <= now.AddSeconds(2) && state.UpdatedAt >= now.AddSeconds(-12);
-        bool online = state.PowerSource is "AC" or "PD";
-        bool knownPower = online || state.PowerSource == "BAT";
-        bool eligible = fresh && knownPower && state.Options?.Enabled == true && state.OwnerMode == "DaemonOwned" &&
-            state.ActiveScenario.EndsWith("_Open", StringComparison.Ordinal) && state.Options.RefreshHz is 0 or 60 or 180;
-        bool softPlacement = fresh && knownPower && state.Options?.Enabled == true && state.Options.SoftPlacement &&
-            state.Diagnostics?.PreferredCcd is 0 or 1;
-        return new RefreshRequest(eligible ? state.Options!.RefreshHz : -1, state.Options?.EcoBackground == true,
-            fresh, online, eligible && state.LidOpen, eligible && state.OwnerMode == "DaemonOwned",
-            softPlacement, state.AppId, state.Diagnostics?.PreferredCcd);
+        DateTime modified = File.GetLastWriteTimeUtc(path);
+        long tick = Environment.TickCount64;
+        if (_cachedState is null || modified != _lastModified)
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            _cachedState = stream.Length is > 0 and <= 2097152 ? JsonSerializer.Deserialize<DaemonState>(stream) : null;
+            _lastModified = modified;
+            _cachedAt = tick;
+        }
+        return EvaluateState(_cachedState, DateTimeOffset.UtcNow, tick - _cachedAt);
     }
-    catch { return null; }
+    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
+    {
+        _cachedState = null;
+        return null;
+    }
 }
 
-record RefreshRequest(int RefreshHz, bool EcoBackground, bool Fresh, bool Online, bool Open, bool Owned,
+static RefreshRequest? EvaluateState(DaemonState? state, DateTimeOffset now, long cacheAgeMs)
+{
+    if (state is null || state.Protocol is not (null or 2) ||
+        (state.Protocol is null && state.Version != "3.0")) return null;
+    bool fresh = cacheAgeMs is >= 0 and <= 12000 && (now - state.UpdatedAt).TotalSeconds is >= -2 and <= 12;
+    bool online = state.PowerSource is "AC" or "PD";
+    bool eligible = fresh && (online || state.PowerSource == "BAT") && state.Options?.Enabled == true &&
+        state.OwnerMode == "DaemonOwned" && state.LidOpen && state.LidKnown &&
+        state.ActiveScenario?.EndsWith("_Open", StringComparison.Ordinal) == true && state.Options.RefreshHz is 0 or 60 or 180;
+    bool softPlacement = eligible && !online && state.Options!.SoftPlacement &&
+        state.Diagnostics is { PreferredCcd: 0 or 1, BackgroundCritical: false, Fullscreen: false };
+    return new RefreshRequest(eligible ? state.Options!.RefreshHz : null, eligible && state.Options!.EcoBackground,
+        fresh, online, eligible, eligible, softPlacement, state.AppId ?? "", state.Diagnostics?.PreferredCcd);
+}
+
+record RefreshRequest(int? RefreshHz, bool EcoBackground, bool Fresh, bool Online, bool Open, bool Owned,
     bool SoftPlacement, string StateAppId, int? PreferredCcd);
-record DisplayMode(string DeviceName, int Width, int Height, int Frequency);
 sealed class DaemonState
 {
-    public DateTime UpdatedAt { get; set; }
+    public string Version { get; set; } = "";
+    public int? Protocol { get; set; }
+    public DateTimeOffset UpdatedAt { get; set; }
     public string OwnerMode { get; set; } = "";
     public string ActiveScenario { get; set; } = "";
     public string PowerSource { get; set; } = "";
     public bool LidOpen { get; set; }
+    public bool LidKnown { get; set; }
     public DaemonOptions? Options { get; set; }
     public string AppId { get; set; } = "";
     public DaemonDiagnostics? Diagnostics { get; set; }
 }
-sealed class DaemonOptions { public bool Enabled { get; set; } public int RefreshHz { get; set; } public bool EcoBackground { get; set; } public bool SoftPlacement { get; set; } }
-sealed class DaemonDiagnostics { public int? PreferredCcd { get; set; } }
-[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct DisplayDevice { public int Size; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceString; public int StateFlags; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceId; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string DeviceKey; }
-[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct DevMode { [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string DeviceName; public short SpecVersion, DriverVersion, Size, DriverExtra; public int Fields; public int PositionX, PositionY, DisplayOrientation, DisplayFixedOutput; public short Color, Duplex, YResolution, TTOption, Collate; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string FormName; public short LogPixels; public int BitsPerPel, PelsWidth, PelsHeight, DisplayFlags, DisplayFrequency, ICMMethod, ICMIntent, MediaType, DitherType, Reserved1, Reserved2, PanningWidth, PanningHeight; }
-[StructLayout(LayoutKind.Sequential)] struct Luid { public uint LowPart; public int HighPart; }
-[StructLayout(LayoutKind.Sequential)] struct Rational { public uint Numerator, Denominator; }
-[StructLayout(LayoutKind.Sequential)] struct DisplayConfigPathSource { public Luid AdapterId; public uint Id, ModeInfoIdx, StatusFlags; }
-[StructLayout(LayoutKind.Sequential)] struct DisplayConfigPathTarget { public Luid AdapterId; public uint Id, ModeInfoIdx; public int OutputTechnology; public uint Rotation, Scaling; public Rational RefreshRate; public uint ScanLineOrdering; public int TargetAvailable; public uint StatusFlags; }
-[StructLayout(LayoutKind.Sequential)] struct DisplayConfigPathInfo { public DisplayConfigPathSource Source; public DisplayConfigPathTarget Target; public uint Flags; }
-[StructLayout(LayoutKind.Sequential)] struct DisplayConfigModeInfo { public uint InfoType, Id; public Luid AdapterId; [MarshalAs(UnmanagedType.ByValArray, SizeConst = 32)] public byte[] Data; }
-[StructLayout(LayoutKind.Sequential)] struct DisplayConfigDeviceInfoHeader { public int Type, Size; public Luid AdapterId; public uint Id; }
-[StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)] struct DisplayConfigTargetDeviceName { public DisplayConfigDeviceInfoHeader Header; public uint Flags; public int OutputTechnology; public ushort EdidManufactureId, EdidProductCodeId; public uint ConnectorInstance; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string FriendlyName; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string MonitorDevicePath; }
-[DllImport("user32.dll", SetLastError = true)] static extern int GetDisplayConfigBufferSizes(uint flags, out uint paths, out uint modes);
-[DllImport("user32.dll", SetLastError = true)] static extern int QueryDisplayConfig(uint flags, ref uint paths, [Out] DisplayConfigPathInfo[] pathArray, ref uint modes, [Out] DisplayConfigModeInfo[] modeArray, IntPtr topology);
-[DllImport("user32.dll", SetLastError = true)] static extern int DisplayConfigGetDeviceInfo(ref DisplayConfigTargetDeviceName request);
-[DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool EnumDisplayDevices(string? device, uint index, ref DisplayDevice display, uint flags);
-[DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool EnumDisplaySettingsEx(string device, uint mode, ref DevMode devMode, uint flags);
-[DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern int ChangeDisplaySettingsEx(string device, ref DevMode devMode, IntPtr window, uint flags, IntPtr param);
+sealed class DaemonOptions
+{
+    public bool Enabled { get; set; }
+    public int RefreshHz { get; set; }
+    public bool EcoBackground { get; set; }
+    public bool SoftPlacement { get; set; }
+}
+sealed class DaemonDiagnostics
+{
+    public int? PreferredCcd { get; set; }
+    public bool BackgroundCritical { get; set; }
+    public bool Fullscreen { get; set; }
+}
 }

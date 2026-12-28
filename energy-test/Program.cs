@@ -1,48 +1,67 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using static StepWork;
 
 if (!OperatingSystem.IsWindows()) { Console.Error.WriteLine("Windows is required."); return 2; }
-if (args is ["--replay", string input])
+try { return await Run(args); }
+catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException or JsonException or InvalidDataException)
 {
-    var raw = JsonSerializer.Deserialize<Report>(File.ReadAllText(input)) ?? throw new InvalidDataException();
-    var normalized = raw.Samples.Select(s => s with { RateMilliwatts = BatterySampler.Normalize(s.RateMilliwatts) }).ToList();
-    var corrected = raw with { SchemaVersion = 2, Samples = normalized, Battery = Energy(normalized, 0, long.MaxValue) };
-    Console.WriteLine(JsonSerializer.Serialize(corrected, new JsonSerializerOptions { WriteIndented = true }));
+    Console.Error.WriteLine($"Energy test could not read the input or create a new output file ({e.GetType().Name}).");
+    return 2;
+}
+
+static async Task<int> Run(string[] args)
+{
+    if (args.Length > 0 && args[0] is "--record" or "--record-static") return Recorder.Run(args);
+    if (args is ["--step", "cpu" or "memory", string logPath, string snapshot])
+        return Recorder.Run(new[] { "--step", logPath, "90", "1", args[1], "A", snapshot }, new StepWork(args[1]));
+    if (args is ["--replay", string input])
+    {
+        var raw = JsonSerializer.Deserialize<Report>(File.ReadAllText(input)) ?? throw new InvalidDataException();
+        var normalized = raw.Samples.Select(s => s with
+        {
+            RateMilliwatts = s.CanDischarge ? BatterySampler.Normalize(s.RawRateU32 ?? s.RateMilliwatts,
+                alreadyNormalized: raw.SchemaVersion >= 2 && s.RawRateU32 == null) : null
+        }).ToList();
+        var corrected = raw with { SchemaVersion = 2, Samples = normalized, Battery = Energy(normalized, 0, long.MaxValue) };
+        Console.WriteLine(JsonSerializer.Serialize(corrected, new JsonSerializerOptions { WriteIndented = true }));
+        return 0;
+    }
+    if (!Options.Parse(args, out var options, out string? error))
+    { Console.Error.WriteLine(error); Console.Error.WriteLine("Usage: dotnet run --project energy-test/EnergyTest.csproj -- --duration-seconds 30 [--output result.json]"); return 2; }
+
+    var samples = new List<BatterySample>(); var sampler = new BatterySampler();
+    using var stop = new CancellationTokenSource();
+    long start = Stopwatch.GetTimestamp();
+    Task sampling = Sample(sampler, samples, stop.Token);
+    var fixedWork = Fixed(5_000_000);
+    var concurrency = Concurrent(4, 1_000_000);
+    var response = await SmallTasks(options.Seconds, stop.Token);
+    stop.Cancel(); await sampling;
+    long end = Stopwatch.GetTimestamp();
+    var report = new Report(2, DateTimeOffset.UtcNow - Stopwatch.GetElapsedTime(start, end), options.Seconds,
+        Stopwatch.GetElapsedTime(start, end).TotalSeconds, 1000,
+        "Battery counters often update about every 10 seconds. One-second polling is not one-second sensor resolution.",
+        Energy(samples, start, end), response, fixedWork, concurrency, samples);
+    string json = JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true });
+    if (options.Output is null) Console.WriteLine(json);
+    else
+    {
+        string path = Path.GetFullPath(options.Output);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        await using (var output = new StreamWriter(File.Open(path, FileMode.CreateNew, FileAccess.Write)))
+            await output.WriteAsync(json);
+        Console.WriteLine("JSON report written to " + path);
+    }
     return 0;
 }
-if (!Options.Parse(args, out var options, out string? error))
-{ Console.Error.WriteLine(error); Console.Error.WriteLine("Usage: dotnet run --project energy-test/EnergyTest.csproj -- --duration-seconds 30 [--output result.json]"); return 2; }
-
-var samples = new List<BatterySample>(); var sampler = new BatterySampler();
-using var stop = new CancellationTokenSource();
-long start = Stopwatch.GetTimestamp();
-Task sampling = Sample(sampler, samples, stop.Token);
-var fixedWork = Fixed(5_000_000);
-var concurrency = Concurrent(4, 1_000_000);
-var response = await SmallTasks(options.Seconds, stop.Token);
-stop.Cancel(); await sampling;
-long end = Stopwatch.GetTimestamp();
-var report = new Report(2, DateTimeOffset.UtcNow - Stopwatch.GetElapsedTime(start, end), options.Seconds,
-    Stopwatch.GetElapsedTime(start, end).TotalSeconds, 1000,
-    "Battery counters often update about every 10 seconds. One-second polling is not one-second sensor resolution.",
-    Energy(samples, start, end), response, fixedWork, concurrency, samples);
-string json = JsonSerializer.Serialize(report, new JsonSerializerOptions { WriteIndented = true });
-if (options.Output is null) Console.WriteLine(json);
-else { string path = Path.GetFullPath(options.Output); Directory.CreateDirectory(Path.GetDirectoryName(path)!); await File.WriteAllTextAsync(path, json); Console.WriteLine("JSON report written to " + path); }
-return 0;
 
 static async Task Sample(BatterySampler sampler, List<BatterySample> samples, CancellationToken token)
 {
     using var timer = new PeriodicTimer(TimeSpan.FromSeconds(1));
     try { do { lock (samples) samples.Add(sampler.Read(Stopwatch.GetTimestamp())); } while (await timer.WaitForNextTickAsync(token)); }
     catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-}
-static ulong Work(long start, int count)
-{
-    ulong hash = 14695981039346656037UL;
-    for (int i = 0; i < count; i++) { hash ^= unchecked((ulong)(start + i) + 0x9E3779B97F4A7C15UL); hash *= 1099511628211UL; hash ^= hash >> 29; }
-    return hash;
 }
 static FixedResult Fixed(int count)
 { long t = Stopwatch.GetTimestamp(); ulong sum = Work(0, count); double seconds = Stopwatch.GetElapsedTime(t).TotalSeconds; return new(count, seconds, count / seconds, sum); }
@@ -76,8 +95,10 @@ static EnergyInterval Energy(List<BatterySample> samples, long start, long end)
 {
     BatterySample[] v; lock (samples) v = samples.Where(x => x.Timestamp >= start && x.Timestamp <= end).ToArray();
     double[] rates = v.Where(x => x.RateMilliwatts is > 0).Select(x => x.RateMilliwatts!.Value / 1000.0).ToArray();
-    uint? first = v.FirstOrDefault(x => x.RemainingMWh.HasValue)?.RemainingMWh, last = v.LastOrDefault(x => x.RemainingMWh.HasValue)?.RemainingMWh;
-    double? used = first.HasValue && last.HasValue && last <= first ? (first.Value - last.Value) / 1000.0 : null;
+    bool continuous = v.Length >= 2 && v.All(s => s.CanDischarge);
+    uint? first = continuous ? v[0].RemainingMWh : null;
+    uint? last = continuous ? v[^1].RemainingMWh : null;
+    double? used = first.HasValue && last.HasValue && last < first ? (first.Value - last.Value) / 1000.0 : null;
     string note = used.HasValue ? "Estimated from capacity delta; approximately 10-second counter updates quantize the result." : "Wh unavailable because capacity is missing, unchanged, or increased. No estimate from percent.";
     return new(v.Length, v.FirstOrDefault()?.Percent, v.LastOrDefault()?.Percent, first, last, used,
         rates.Length == 0 ? null : rates.Average(), rates.Length == 0 ? null : rates.Max(), note);
@@ -85,11 +106,13 @@ static EnergyInterval Energy(List<BatterySample> samples, long start, long end)
 
 internal sealed class BatterySampler
 {
-    public static uint? Normalize(uint? raw)
+    public static uint? Normalize(uint? raw, bool alreadyNormalized = false)
     {
-        if (raw is null or uint.MaxValue) return null;
-        long rate = Math.Abs((long)unchecked((int)raw.Value));
-        return rate is > 0 and < 500000 ? (uint)rate : null;
+        if (!raw.HasValue) return null;
+        int rate = unchecked((int)raw.Value);
+        if (alreadyNormalized) return rate is > 0 and <= 250000 ? raw.Value : null;
+        // SystemBatteryState is negative in discharge. -1 and INT_MIN are unavailable.
+        return rate is < -1 and >= -250000 ? (uint)-rate : null;
     }
     [DllImport("powrprof.dll")] private static extern uint CallNtPowerInformation(int level, IntPtr input, int inputLength, out BatteryState output, int outputLength);
     [DllImport("kernel32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static extern bool GetSystemPowerStatus(out PowerStatus status);
@@ -98,9 +121,14 @@ internal sealed class BatterySampler
     public BatterySample Read(long tick)
     {
         bool p = GetSystemPowerStatus(out var ps); uint rc = CallNtPowerInformation(5, IntPtr.Zero, 0, out var b, Marshal.SizeOf<BatteryState>()); bool ok = rc == 0 && b.Present != 0;
-        return new(tick, DateTimeOffset.UtcNow, p ? ps.Ac : null, p && ps.Percent != 255 ? ps.Percent : null,
-            ok ? b.RemainingMWh : null, ok ? b.MaxMWh : null, ok && b.Discharging != 0 ? Normalize(b.RateMilliwatts) : null,
-            ok ? b.Charging != 0 : null, ok ? b.Discharging != 0 : null, p, rc == 0 ? b.Present != 0 : null, rc);
+        var sample = new BatterySample(tick, DateTimeOffset.UtcNow, p ? ps.Ac : null, p && ps.Percent <= 100 ? ps.Percent : null,
+            ok ? b.RemainingMWh : null, ok ? b.MaxMWh : null, null, ok ? b.Charging != 0 : null,
+            ok ? b.Discharging != 0 : null, p, rc == 0 ? b.Present != 0 : null, rc)
+        {
+            BatteryOnline = ok ? b.AcOn != 0 : null,
+            RawRateU32 = ok ? b.RateMilliwatts : null
+        };
+        return sample.CanDischarge ? sample with { RateMilliwatts = Normalize(sample.RawRateU32) } : sample;
     }
 }
 internal sealed record Options(int Seconds, string? Output)
@@ -118,7 +146,15 @@ internal sealed record Options(int Seconds, string? Output)
         result = new(seconds, output); error = null; return true;
     }
 }
-internal sealed record BatterySample(long Timestamp, DateTimeOffset Utc, byte? AcLineStatus, byte? Percent, uint? RemainingMWh, uint? MaximumMWh, uint? RateMilliwatts, bool? Charging, bool? Discharging, bool PowerStatusRead, bool? BatteryPresent, uint BatteryApiStatus);
+internal sealed record BatterySample(long Timestamp, DateTimeOffset Utc, byte? AcLineStatus, byte? Percent, uint? RemainingMWh, uint? MaximumMWh, uint? RateMilliwatts, bool? Charging, bool? Discharging, bool PowerStatusRead, bool? BatteryPresent, uint BatteryApiStatus)
+{
+    public bool? BatteryOnline { get; init; }
+    public uint? RawRateU32 { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool CanDischarge => PowerStatusRead && AcLineStatus == 0 && BatteryOnline != true && BatteryApiStatus == 0 &&
+        BatteryPresent == true && Charging == false && Discharging == true && MaximumMWh is >= 1000 and <= 150000 &&
+        RemainingMWh <= MaximumMWh;
+}
 internal sealed record EnergyInterval(int SampleCount, byte? StartPercent, byte? EndPercent, uint? StartRemainingMWh, uint? EndRemainingMWh, double? EstimatedUsedWh, double? MeanDischargeWatts, double? PeakDischargeWatts, string ErrorNote);
 internal sealed record Latency(double? P50, double? P90, double? P95, double? P99, double? Maximum);
 internal sealed record ResponseResult(string Task, int Count, double Seconds, double TasksPerSecond, Latency LatencyMs);

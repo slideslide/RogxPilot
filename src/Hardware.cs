@@ -98,7 +98,15 @@ public sealed partial class SmuController : IDisposable
     private MethodInfo _refreshPt;
     private object _pt;
     private PropertyInfo _tableProp;
-    private DateTime _lastInitAttemptUtc = DateTime.MinValue;
+    private long? _lastInitMs;
+    private bool _resolving;
+    internal string AdapterVersion { get; private set; }
+
+    private Assembly ResolveDependency(AssemblyLoadContext context, AssemblyName name)
+    {
+        string candidate = Path.Combine(_libDir, name.Name + ".dll");
+        return File.Exists(candidate) ? context.LoadFromAssemblyPath(candidate) : null;
+    }
 
     public SmuController(string libDir)
     {
@@ -108,8 +116,9 @@ public sealed partial class SmuController : IDisposable
     private bool EnsureInit()
     {
         if (_cpu != null) return true;
-        if ((DateTime.UtcNow - _lastInitAttemptUtc).TotalSeconds < 30) return false;
-        _lastInitAttemptUtc = DateTime.UtcNow;
+        long now = Environment.TickCount64;
+        if (_lastInitMs.HasValue && now - _lastInitMs.Value < 30000) return false;
+        _lastInitMs = now;
         try
         {
             string zPath = Path.Combine(_libDir, "ZenStates-Core.dll");
@@ -118,11 +127,11 @@ public sealed partial class SmuController : IDisposable
                 Logger.Warn($"ZenStates-Core.dll not found at {zPath}");
                 return false;
             }
-            AssemblyLoadContext.Default.Resolving += (ctx, name) =>
+            if (!_resolving)
             {
-                string candidate = Path.Combine(_libDir, name.Name + ".dll");
-                return File.Exists(candidate) ? ctx.LoadFromAssemblyPath(candidate) : null;
-            };
+                AssemblyLoadContext.Default.Resolving += ResolveDependency;
+                _resolving = true;
+            }
             var prevDir = Environment.CurrentDirectory;
             Environment.CurrentDirectory = _libDir;
             try
@@ -136,6 +145,8 @@ public sealed partial class SmuController : IDisposable
                 _refreshPt = cpuType.GetMethod("RefreshPowerTable");
                 _pt = cpuType.GetField("powerTable")!.GetValue(_cpu);
                 _tableProp = _pt!.GetType().GetProperty("Table");
+                if (_sendMp1 == null || _refreshPt == null || _tableProp == null) throw new MissingMemberException("ZenStates adapter");
+                AdapterVersion = zasm.GetName().Version?.ToString();
                 Logger.Info("SMU initialized via ZenStates-Core + PawnIO");
                 return true;
             }
@@ -195,15 +206,16 @@ public sealed partial class SmuController : IDisposable
             throw new InvalidOperationException($"Core {core} rejected CO {offset}");
     }
 
+    internal static bool SupportedProcessor => System.Runtime.Intrinsics.X86.X86Base.IsSupported &&
+        System.Runtime.Intrinsics.X86.X86Base.CpuId(1, 0).Eax == 0xB70F00 && Environment.ProcessorCount == 32;
+
     public bool SetOpenOffsets(int[] offsets, out string status)
     {
         lock (_lock)
         {
             status = "SMU_UNAVAILABLE";
             if (!EnsureInit()) return false;
-            if (!System.Runtime.Intrinsics.X86.X86Base.IsSupported ||
-                System.Runtime.Intrinsics.X86.X86Base.CpuId(1, 0).Eax != 0xB70F00 ||
-                Environment.ProcessorCount != 32 || offsets.Length != 16 || offsets.Any(x => x is < -35 or > 0))
+            if (!SupportedProcessor || offsets.Length != 16 || offsets.Any(x => x is < -35 or > 0))
             {
                 status = "UNSUPPORTED_PROFILE";
                 return false;
@@ -230,8 +242,11 @@ public sealed partial class SmuController : IDisposable
             if (!EnsureInit()) return null;
             try
             {
-                _refreshPt.Invoke(_cpu, null);
+                if (_refreshPt.Invoke(_cpu, null)?.ToString() != "OK") return null;
                 var table = (float[])_tableProp.GetValue(_pt);
+                if (_smu.GetType().GetProperty("TableVersion")?.GetValue(_smu) is not uint revision ||
+                    !SensorSample.Supported(table, revision) || table[4] is not (>= 1 and <= 300) ||
+                    table[2] is not (>= 1 and <= 300)) return null;
                 return ((int)Math.Round(table[4]), (int)Math.Round(table[2]));
             }
             catch (Exception ex)
@@ -251,7 +266,7 @@ public sealed partial class SmuController : IDisposable
             if (!EnsureInit() || slow is < 10 or > 27 || fast < slow || fast > 31) return false;
             bool Send(uint message, int watts)
             {
-                if (PowerNative.GetBatteryInfo().Online) return false;
+                if (PowerNative.GetBatteryInfo().Online != false) return false;
                 uint[] args = { (uint)(watts * 1000), 0, 0, 0, 0, 0 };
                 return _sendMp1.Invoke(_smu, new object[] { message, args })?.ToString() == "OK";
             }
@@ -286,17 +301,13 @@ public sealed partial class SmuController : IDisposable
                 var status = _refreshPt.Invoke(_cpu, null);
                 if (status?.ToString() != "OK") return "TABLE_UNAVAILABLE";
                 var t = (float[])_tableProp.GetValue(_pt);
-                if (t == null || t.Length < 0xC60 / 4) return "TABLE_SHORT";
-                if (_smu.GetType().GetProperty("TableVersion")?.GetValue(_smu) is uint revision)
-                    Sensors = SensorSample.Parse(t, revision);
-                float stapmLim = t[0x000 / 4];
-                float stapmVal = t[0x004 / 4];
-                float fastVal = t[0x00C / 4];
-                float slowVal = t[0x014 / 4];
-                float tctlLim = t[0x048 / 4];
-                float tctlVal = t[0x04C / 4];
-                float gfxTemp = t[0x550 / 4];
-                return $"STAPM {stapmVal:F1}/{stapmLim:F0}W FAST {fastVal:F1}/{t[2]:F0}W SLOW {slowVal:F1}/{t[4]:F0}W Tctl {tctlVal:F1}/{tctlLim:F0}C GFX {gfxTemp:F1}C";
+                if (_smu.GetType().GetProperty("TableVersion")?.GetValue(_smu) is not uint revision)
+                    return "TABLE_VERSION_UNKNOWN";
+                Sensors = SensorSample.Parse(t, revision);
+                if (Sensors == null) return $"TABLE_UNSUPPORTED {revision:X} {t?.Length * sizeof(float)}B";
+                string Number(float value, int max = 300) => value >= 0 && value <= max ? value.ToString("F1") : "?";
+                return $"STAPM {Number(t[1])}/{Number(t[0])}W FAST {Sensors.PackageWatts:F1}/{Sensors.FastLimitW:F0}W " +
+                    $"SLOW {Number(t[5])}/{Sensors.SlowLimitW:F0}W Tctl {Sensors.Temp:F1}/{Number(t[18], 125)}C GFX {Sensors.GfxTempC:F1}C";
             }
             catch (Exception ex)
             {
@@ -311,7 +322,12 @@ public sealed partial class SmuController : IDisposable
         {
             try { d.Dispose(); } catch { }
         }
-        _cpu = null;
+        AdapterVersion = null;
+        _cpu = _pt = _smu = null;
+        _sendMp1 = _refreshPt = null;
+        _tableProp = null;
+        if (_resolving) AssemblyLoadContext.Default.Resolving -= ResolveDependency;
+        _resolving = false;
     }
 
     public void Dispose()
@@ -461,12 +477,12 @@ public static class PowerNative
         return ok && res == 0;
     }
 
-    public static (bool Online, int Percent) GetBatteryInfo()
-    {
-        if (GetSystemPowerStatus(out var sps))
-            return (sps.ACLineStatus == 1, sps.BatteryLifePercent);
-        return (true, -1);
-    }
+    public static (bool? Online, int Percent) GetBatteryInfo() =>
+        GetSystemPowerStatus(out var status) ? BatteryInfo(status) : (null, -1);
+
+    internal static (bool? Online, int Percent) BatteryInfo(SystemPowerStatus status) =>
+        (status.ACLineStatus switch { 0 => false, 1 => true, _ => null },
+            status.BatteryLifePercent <= 100 ? status.BatteryLifePercent : -1);
 }
 
 public static class WifiNative

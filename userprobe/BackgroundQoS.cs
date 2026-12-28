@@ -29,7 +29,9 @@ internal sealed class BackgroundQoS : IDisposable
                 {
                     int pid = process.Id;
                     if (pid == foregroundPid || !IsCurrentUser(process)) continue;
-                    long startTicks = process.StartTime.ToFileTimeUtc();
+                    long startTicks;
+                    try { startTicks = process.StartTime.ToFileTimeUtc(); }
+                    catch (Exception e) when (e is InvalidOperationException or System.ComponentModel.Win32Exception) { continue; }
                     current.Add(pid);
                     if (_original.TryGetValue(pid, out var tracked))
                     {
@@ -55,7 +57,7 @@ internal sealed class BackgroundQoS : IDisposable
         Status = allowed ? $"enabled for {_original.Count} background HYPHelper process(es)" : "disabled, original process states restored";
     }
 
-    private static bool TryEnable(int pid, long expectedCreationTime, out ProcessPowerState original)
+    internal static bool TryEnable(int pid, long expectedCreationTime, out ProcessPowerState original)
     {
         original = default;
         using SafeProcessHandle process = OpenProcess(ProcessQueryLimitedInformation | ProcessSetInformation, false, pid);
@@ -63,24 +65,24 @@ internal sealed class BackgroundQoS : IDisposable
         var state = new ProcessPowerState { Version = Version, ControlMask = ExecutionSpeed, StateMask = 0 };
         if (!GetProcessInformation(process, PowerThrottling, ref state, (uint)Marshal.SizeOf<ProcessPowerState>())) return false;
         original = state;
-        if ((state.ControlMask & ExecutionSpeed) != 0 && (state.StateMask & ExecutionSpeed) != 0) return true;
+        if ((state.ControlMask & ExecutionSpeed) != 0 && (state.StateMask & ExecutionSpeed) != 0) return false;
         state.ControlMask |= ExecutionSpeed;
         state.StateMask |= ExecutionSpeed;
         return SetProcessInformation(process, PowerThrottling, ref state, (uint)Marshal.SizeOf<ProcessPowerState>());
     }
 
-    private static bool TryRestore(int pid, ProcessPowerState state)
+    internal static bool TryRestoreIfSameProcess(int pid, TrackedPowerState tracked)
     {
         using SafeProcessHandle process = OpenProcess(ProcessQueryLimitedInformation | ProcessSetInformation, false, pid);
-        return !process.IsInvalid && SetProcessInformation(process, PowerThrottling, ref state, (uint)Marshal.SizeOf<ProcessPowerState>());
-    }
-
-    private static bool TryRestoreIfSameProcess(int pid, TrackedPowerState tracked)
-    {
-        using SafeProcessHandle process = OpenProcess(ProcessQueryLimitedInformation | ProcessSetInformation, false, pid);
-        ProcessPowerState original = tracked.Original;
-        return !process.IsInvalid && HasCreationTime(process, tracked.StartTicks) &&
-            SetProcessInformation(process, PowerThrottling, ref original, (uint)Marshal.SizeOf<ProcessPowerState>());
+        if (process.IsInvalid || !HasCreationTime(process, tracked.StartTicks)) return false;
+        var current = new ProcessPowerState { Version = Version };
+        uint size = (uint)Marshal.SizeOf<ProcessPowerState>();
+        if (!GetProcessInformation(process, PowerThrottling, ref current, size)) return false;
+        // Release only our flag. Keep changes to timer resolution and any newer app override.
+        if ((current.ControlMask & current.StateMask & ExecutionSpeed) == 0) return false;
+        current.ControlMask = (current.ControlMask & ~ExecutionSpeed) | (tracked.Original.ControlMask & ExecutionSpeed);
+        current.StateMask = (current.StateMask & ~ExecutionSpeed) | (tracked.Original.StateMask & ExecutionSpeed);
+        return SetProcessInformation(process, PowerThrottling, ref current, size);
     }
 
     private static bool HasCreationTime(SafeProcessHandle process, long expected) =>
@@ -96,8 +98,8 @@ internal sealed class BackgroundQoS : IDisposable
             try
             {
                 using var identity = new WindowsIdentity(token);
-                var owner = WindowsIdentity.GetCurrent().User;
-                return owner is not null && identity.User?.Equals(owner) == true;
+                using var owner = WindowsIdentity.GetCurrent();
+                return owner.User is not null && identity.User?.Equals(owner.User) == true;
             }
             finally { CloseHandle(token); }
         }
@@ -123,9 +125,9 @@ internal sealed class BackgroundQoS : IDisposable
         Status = "disposed";
     }
 
-    [StructLayout(LayoutKind.Sequential)] private struct ProcessPowerState { public uint Version, ControlMask, StateMask; }
+    [StructLayout(LayoutKind.Sequential)] internal struct ProcessPowerState { public uint Version, ControlMask, StateMask; }
     [StructLayout(LayoutKind.Sequential)] private struct FileTime { public uint Low, High; }
-    private readonly record struct TrackedPowerState(long StartTicks, ProcessPowerState Original);
+    internal readonly record struct TrackedPowerState(long StartTicks, ProcessPowerState Original);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern SafeProcessHandle OpenProcess(int access, bool inherit, int pid);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern bool GetProcessInformation(SafeProcessHandle process, int type, ref ProcessPowerState state, uint size);
     [DllImport("kernel32.dll", SetLastError = true)] private static extern bool SetProcessInformation(SafeProcessHandle process, int type, ref ProcessPowerState state, uint size);

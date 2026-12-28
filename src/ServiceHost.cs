@@ -74,7 +74,6 @@ public static class ServiceHost
     {
         public Guid PowerSetting;
         public uint DataLength;
-        public byte Data;
     }
 
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
@@ -99,9 +98,10 @@ public static class ServiceHost
     [DllImport("powrprof.dll", SetLastError = true)]
     private static extern uint PowerUnregisterSuspendResumeNotification(IntPtr registrationHandle);
 
-    public static void RunAsService(string baseDir)
+    private static string _baseDir;
+    public static bool RunAsService(string baseDir)
     {
-        _engine = new DaemonEngine(baseDir);
+        _baseDir = baseDir;
         _serviceMainDelegate = ServiceMain;
         var table = new[]
         {
@@ -111,8 +111,10 @@ public static class ServiceHost
         if (!StartServiceCtrlDispatcher(table))
         {
             int err = Marshal.GetLastWin32Error();
-            Logger.Error($"StartServiceCtrlDispatcher failed: {err}");
+            Console.Error.WriteLine($"StartServiceCtrlDispatcher failed: {err}");
+            return false;
         }
+        return _status.dwCurrentState == SERVICE_STOPPED && _status.dwWin32ExitCode == 0;
     }
 
     private static void ServiceMain(uint argc, IntPtr argv)
@@ -136,6 +138,8 @@ public static class ServiceHost
 
         try
         {
+            Logger.Init(_baseDir);
+            _engine = new DaemonEngine(_baseDir);
             _lidNotify = RegisterPowerSettingNotification(_statusHandle, ref GuidLidSwitch, DEVICE_NOTIFY_SERVICE_HANDLE);
             _acdcNotify = RegisterPowerSettingNotification(_statusHandle, ref GuidAcDcSource, DEVICE_NOTIFY_SERVICE_HANDLE);
             _suspendResumeDelegate = SuspendResumeCallback;
@@ -157,11 +161,14 @@ public static class ServiceHost
         }
         catch (Exception ex)
         {
-            Logger.Error($"ServiceMain exception: {ex}");
+            _status.dwWin32ExitCode = 1064;
+            Logger.Error($"ServiceMain exception: {ex.GetType().Name}");
         }
         finally
         {
             _status.dwCurrentState = SERVICE_STOP_PENDING;
+            _status.dwControlsAccepted = 0;
+            _status.dwWaitHint = 30000;
             SetServiceStatus(_statusHandle, ref _status);
 
             if (_lidNotify != IntPtr.Zero) UnregisterPowerSettingNotification(_lidNotify);
@@ -169,7 +176,8 @@ public static class ServiceHost
             if (_suspendResumeNotify != IntPtr.Zero) PowerUnregisterSuspendResumeNotification(_suspendResumeNotify);
             _engine?.Dispose();
 
-            Logger.Info("Service stopped cleanly.");
+            Logger.Info(_status.dwWin32ExitCode == 0 ? "Service stopped cleanly." : "Service stopped after an error.");
+            _status.dwWaitHint = 0;
             _status.dwCurrentState = SERVICE_STOPPED;
             SetServiceStatus(_statusHandle, ref _status);
         }
@@ -189,12 +197,11 @@ public static class ServiceHost
                 if (eventType == PBT_POWERSETTINGCHANGE && eventData != IntPtr.Zero)
                 {
                     var setting = Marshal.PtrToStructure<POWERBROADCAST_SETTING>(eventData);
-                    int val = setting.DataLength >= 4
-                        ? Marshal.ReadInt32(eventData, Marshal.OffsetOf<POWERBROADCAST_SETTING>(nameof(POWERBROADCAST_SETTING.Data)).ToInt32())
-                        : setting.Data;
-                    if (setting.PowerSetting == GuidLidSwitch)
-                        _engine?.OnLidChanged(val != 0);
-                    else if (setting.PowerSetting == GuidAcDcSource)
+                    if (setting.DataLength != sizeof(int)) return 0;
+                    int val = Marshal.ReadInt32(eventData, Marshal.SizeOf<POWERBROADCAST_SETTING>());
+                    if (setting.PowerSetting == GuidLidSwitch && val is 0 or 1)
+                        _engine?.OnLidChanged(val == 1);
+                    else if (setting.PowerSetting == GuidAcDcSource && val is >= 0 and <= 2)
                         _engine?.OnPowerSourceChanged(val);
                 }
                 else if (eventType == PBT_APMSUSPEND)

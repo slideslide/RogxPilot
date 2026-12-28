@@ -7,6 +7,8 @@
     <Nullable>enable</Nullable>
     <LangVersion>latest</LangVersion>
     <AssemblyName>RogxPower.UserProbe</AssemblyName>
+    <FileVersion>3.0.1</FileVersion>
+    <InformationalVersion>3.0.1</InformationalVersion>
     <DefaultItemExcludes>$(DefaultItemExcludes);compilecheck/**;compilecheck/**/*</DefaultItemExcludes>
   </PropertyGroup>
 </Project>

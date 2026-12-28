@@ -1,40 +1,53 @@
 using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
-using System.Globalization;
 using System.Runtime.InteropServices;
-using System.Text.Json.Nodes;
+using System.Text.Json;
 
 namespace RogxPowerDaemon;
 
 internal sealed class WidgetForm : Form
 {
-    private string _layout = "标准";
-    private bool _silk, _hover, _through, _moved, _pinned, _panelOpen;
-    private int _zoom = 100, _focus, _boostMinutes;
-    private string _boostStatus = "";
-    private Point? _drag;
-    private readonly Action? _openCenter;
-    private string _last = "";
-    private bool Small => _layout == "极简";
-    private bool Detail => _layout == "详细";
-    private bool ControlsShown => !_through && (_hover || ContainsFocus || _pinned || _panelOpen);
-    private float ScaleFactor => DeviceDpi / 96f * _zoom / 100f;
+    private const int Expand = 3, Disc = 4, FirstDuration = 5, Cancel = 9;
+    private static readonly int[] Durations = { 5, 15, 30, 60 };
+    internal static readonly string[] Layouts = { "极简", "标准", "详细" };
+    private static readonly int[] Zooms = { 65, 80, 100, 115, 125, 150 };
     private static readonly string[] Preferences = { "续航", "均衡", "性能" };
-    private static readonly Color Ink = Color.FromArgb(244,244,247), Dim = Color.FromArgb(161,165,176);
+    private readonly Action? _openCenter;
+    private readonly string? _positionFile;
+    private bool _moved, _pinned, _panelOpen, _keyboard;
+    private int _zoom = 100, _focus = Disc, _hot = -1;
+    private Point? _drag;
+    private string _last = "";
+    private RectangleF[] _targets = Array.Empty<RectangleF>();
+    private float _width, _hintY;
+    private bool Detail => LayoutName == "详细";
+    private float ScaleFactor => DeviceDpi / 96f * UiScale.PreviewFactor;
+    private int Highlight => _keyboard ? _focus : _hot;
+    private bool ShowReadout => !Through && (Highlight == Disc || _pinned || _panelOpen);
+    private int Count => _panelOpen ? Cancel + 1 : FirstDuration;
+    internal string LayoutName { get; private set; } = "标准";
+    internal bool Silk { get; private set; }
+    internal bool Through { get; private set; }
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    internal Func<bool>? CanRefresh { get; init; }
     public int Paints { get; private set; }
+    protected override bool ShowWithoutActivation => true;
     protected override CreateParams CreateParams
     {
         get
         {
             var p = base.CreateParams;
-            p.ExStyle |= 0x80000 | 0x80; // Layered tool window
-            if (_through) p.ExStyle |= 0x20;
+            p.ExStyle |= 0x80000 | 0x80; // WS_EX_LAYERED | WS_EX_TOOLWINDOW
+            if (Through) p.ExStyle |= 0x20;
+            else p.ExStyle &= ~0x20;
             return p;
         }
     }
 
-    public WidgetForm(Action? openCenter = null)
+    private sealed record Placement(string Layout, bool Silk, int Zoom, int X, int Y);
+
+    public WidgetForm(Action? openCenter = null, bool remember = false)
     {
         _openCenter = openCenter;
         FormBorderStyle = FormBorderStyle.None;
@@ -44,360 +57,421 @@ internal sealed class WidgetForm : Form
         AccessibleRole = AccessibleRole.Pane;
         AutoScaleMode = AutoScaleMode.None;
         StartPosition = FormStartPosition.Manual;
-        _focus = Math.Sign(PilotState.GetInt("Options.Bias")) + 1;
-        SetLayout(_layout);
+        var area = Screen.FromPoint(Cursor.Position).WorkingArea;
+        if (remember && !PilotState.PreviewMode && Environment.UserInteractive)
+        {
+            _positionFile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RogxPowerDaemon", "widget.json");
+            try
+            {
+                if (File.Exists(_positionFile) && JsonSerializer.Deserialize<Placement>(File.ReadAllText(_positionFile)) is { } saved)
+                {
+                    if (Layouts.Contains(saved.Layout)) LayoutName = saved.Layout;
+                    if (Zooms.Contains(saved.Zoom)) _zoom = saved.Zoom;
+                    Silk = saved.Silk;
+                    area = Screen.FromPoint(new Point(saved.X, saved.Y)).WorkingArea;
+                    SetLayout(LayoutName);
+                    Location = Within(area, new Point(saved.X, saved.Y));
+                }
+                else PlaceDefault(area);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { PlaceDefault(area); }
+        }
+        else PlaceDefault(area);
         var menu = Eclipse.Menu();
-        foreach (var name in new[] { "极简", "标准", "详细" }) menu.Items.Add(name, null, (_, _) => SetLayout(name));
+        foreach (var name in Layouts) menu.Items.Add(name, null, (_, _) => SetLayout(name));
+        menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("月蚀 · 35%", null, (_, _) => SetTheme(false));
         menu.Items.Add("光弦 · 38%", null, (_, _) => SetTheme(true));
         var sizes = new ToolStripMenuItem("缩放");
-        foreach (int percent in new[] { 65, 80, 100, 115, 125, 150 })
-            sizes.DropDownItems.Add(percent + "%", null, (_, _) => { _zoom = percent; SetLayout(_layout); });
+        foreach (int percent in Zooms)
+            sizes.DropDownItems.Add(percent + "%", null, (_, _) => SetZoom(percent));
         menu.Items.Add(sizes);
-        menu.Items.Add("穿透鼠标 · 在托盘恢复", null, (_, _) => ToggleClickThrough());
+        menu.Items.Add("穿透鼠标 · 从托盘恢复", null, (_, _) => ToggleClickThrough());
         menu.Items.Add("控制中心", null, (_, _) => _openCenter?.Invoke());
+        menu.Opening += (_, _) =>
+        {
+            foreach (var item in menu.Items.OfType<ToolStripMenuItem>())
+                item.Checked = item.Text == LayoutName || item.Text == (Silk ? "光弦 · 38%" : "月蚀 · 35%");
+            foreach (ToolStripMenuItem item in sizes.DropDownItems) item.Checked = item.Text == _zoom + "%";
+        };
         ContextMenuStrip = menu;
-        DpiChanged += (_, _) => SetLayout(_layout);
+        DpiChanged += (_, _) => SetLayout(LayoutName);
         PilotState.Changed += RefreshData;
     }
 
-    protected override AccessibleObject CreateAccessibilityInstance() => new WidgetAccessibleObject(this);
+    private Point Within(Rectangle area, Point point) => new(
+        Math.Clamp(point.X, area.Left, Math.Max(area.Left, area.Right - Width)),
+        Math.Clamp(point.Y, area.Top, Math.Max(area.Top, area.Bottom - Height)));
 
+    private void PlaceDefault(Rectangle area)
+    {
+        SetLayout(LayoutName);
+        Location = Within(area, new Point(area.Right - Width - 24, area.Top + 44));
+    }
+
+    private void Remember()
+    {
+        if (_positionFile == null || !Visible || _panelOpen) return;
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(_positionFile)!);
+            File.WriteAllText(_positionFile + ".tmp", JsonSerializer.Serialize(new Placement(LayoutName, Silk, _zoom, Left, Top)));
+            File.Move(_positionFile + ".tmp", _positionFile, true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        { PilotState.Notify("无法存储桌面位置", true); }
+    }
+
+    internal void SetTheme(bool silk)
+    {
+        if (Silk == silk) return;
+        Silk = silk;
+        Redraw();
+        Remember();
+    }
+
+    internal void SetZoom(int zoom)
+    {
+        if (!Zooms.Contains(zoom)) return;
+        _zoom = zoom;
+        SetLayout(LayoutName);
+    }
+
+    internal void SetLayout(string layout)
+    {
+        if (!Layouts.Contains(layout)) return;
+        LayoutName = layout;
+        float zoom = _zoom / 100f;
+        float side = Math.Max(140, (layout == "极简" ? 152 : Detail ? 264 : 220) * zoom);
+        float target = Math.Max(44, 50 * zoom);
+        float duration = Math.Max(44, 44 * zoom);
+        float gap = 4 * zoom;
+        var area = Screen.FromControl(this).WorkingArea;
+        float rest = 40 + target + (Detail ? 52 : 0) + (_panelOpen ? duration + 30 : 0);
+        side = Math.Min(side, Math.Max(126, area.Height / ScaleFactor - rest - 4));
+        _width = Math.Max(side + 2 * target + 4, 5 * (duration + gap) + 8);
+        if (Detail) _width = Math.Max(_width, 326);
+        float cx = _width / 2, modeY = side + 10;
+        _targets = new RectangleF[Count];
+        _targets[Disc] = new RectangleF(cx - side / 2, 4, side, side);
+        _targets[Expand] = new RectangleF(_width - target, 4, target, target);
+        for (int i = 0; i < 3; i++)
+            _targets[i] = new RectangleF(cx + (i - 1) * (target + 17 * zoom) - target / 2, modeY, target, target);
+        _hintY = modeY + target + 14;
+        float height = _hintY + 16;
+        if (Detail) height += 52;
+        if (_panelOpen)
+        {
+            for (int i = FirstDuration; i <= Cancel; i++)
+                _targets[i] = new RectangleF(cx + (i - FirstDuration - 2) * (duration + gap) - duration / 2, height + 25, duration, duration);
+            height += duration + 30;
+        }
+        int oldRight = Right;
+        ClientSize = new Size((int)Math.Ceiling(_width * ScaleFactor), (int)Math.Ceiling(height * ScaleFactor));
+        if (IsHandleCreated) Location = Within(area, new Point(oldRight - Width, Top));
+        _hot = -1;
+        Redraw();
+        Remember();
+    }
+
+    internal void ToggleClickThrough()
+    {
+        Through = !Through;
+        if (Through) Dismiss();
+        if (!IsHandleCreated) return;
+        UpdateStyles();
+        Redraw();
+    }
+
+    private string ItemTitle(int index) => index switch
+    {
+        >= 0 and < Expand => Preferences[index] + "偏好",
+        Expand => _panelOpen ? "收起限时释放" : "限时释放",
+        Disc => Readings.Readout,
+        Cancel => "取消限时释放",
+        >= FirstDuration and < Cancel => $"限时释放 {Durations[index - FirstDuration]} 分钟",
+        _ => ""
+    };
+
+    private bool Available(int index)
+    {
+        if (Through || index < 0 || index >= Count) return false;
+        if (index is Disc or Expand) return true;
+        if (!PilotClient.Writable || PilotState.Sending) return false;
+        return index < Expand || (index == Cancel) == (Readings.BoostEnd != null);
+    }
+
+    private void InvokeItem(int index)
+    {
+        if (!Available(index)) return;
+        _focus = index;
+        if (index < Expand) Style.Send(new { Bias = (index - 1) * 2 });
+        else if (index == Expand)
+        {
+            _panelOpen = !_panelOpen;
+            _focus = !_panelOpen ? Expand : Readings.BoostEnd != null ? Cancel : FirstDuration;
+            SetLayout(LayoutName);
+            AccessibilityNotifyClients(AccessibleEvents.Reorder, -1);
+        }
+        else if (index == Disc) _pinned = !_pinned;
+        else Style.Send(new { BoostMinutes = index == Cancel ? 0 : Durations[index - FirstDuration] });
+        Redraw();
+    }
+
+    private void Dismiss()
+    {
+        _hot = -1;
+        _pinned = _keyboard = false;
+        if (_panelOpen)
+        {
+            _panelOpen = false;
+            _focus = Expand;
+            SetLayout(LayoutName);
+            AccessibilityNotifyClients(AccessibleEvents.Reorder, -1);
+        }
+        else Redraw();
+    }
+
+    protected override AccessibleObject CreateAccessibilityInstance() => new WidgetAccessibleObject(this);
     private sealed class WidgetAccessibleObject : ControlAccessibleObject
     {
         private readonly WidgetForm _owner;
         public WidgetAccessibleObject(WidgetForm owner) : base(owner) => _owner = owner;
-        public override int GetChildCount() => _owner._panelOpen ? 9 : 5;
-
-        public override AccessibleObject? GetChild(int index) => index switch
-        {
-            >= 0 and <= 2 => new WidgetItemAccessibleObject(_owner, index),
-            3 => new WidgetItemAccessibleObject(_owner, 3),
-            4 => new WidgetItemAccessibleObject(_owner, 4),
-            >= 5 and <= 8 when _owner._panelOpen => new WidgetItemAccessibleObject(_owner, index),
-            _ => null
-        };
+        public override int GetChildCount() => _owner.Count;
+        public override AccessibleObject? GetChild(int index) => index >= 0 && index < _owner.Count
+            ? new WidgetItemAccessibleObject(_owner, index) : null;
+        public override AccessibleObject? GetFocused() => _owner._keyboard ? GetChild(_owner._focus) : null;
     }
 
     private sealed class WidgetItemAccessibleObject : AccessibleObject
     {
-        private readonly WidgetForm owner;
-        private readonly int index;
-        public WidgetItemAccessibleObject(WidgetForm owner, int index) { this.owner = owner; this.index = index; }
-        private bool IsMode => index < 3;
-        private bool IsExpand => index == 3;
-        private bool IsDisc => index == 4;
-        private int Duration => new[] { 5, 15, 30, 60 }[index - 5];
-        private int SelectedMode => Math.Clamp(Math.Sign(PilotState.GetInt("Options.Bias")) + 1, 0, 2);
-        private RectangleF BoundsDip => IsMode ? owner.ModeBounds()[index] : IsExpand ? owner.ExpandBounds() :
-            IsDisc ? owner.DiscBounds() : owner.BoostBounds()[index - 5];
-
-        public override string? Name
-        {
-            get => IsMode ? Preferences[index] + "偏好" : IsExpand ? "快捷控制" : IsDisc ? "电量与功耗圆盘" : $"限时释放 {Duration} 分钟";
-            set { }
-        }
-        public override AccessibleRole Role => IsDisc ? AccessibleRole.Graphic : AccessibleRole.PushButton;
-        public override AccessibleObject? Parent => owner.AccessibilityObject;
-        public override string? DefaultAction => IsDisc ? "固定或取消固定读数" : IsExpand ? "展开或收起快捷控制" : IsMode ? "选择偏好" : "启用限时性能释放";
-        public override string? Description => IsMode ? index == SelectedMode ? "当前选中偏好" : "未选中" :
-            IsDisc ? "显示电量、预计续航和整机放电" : IsExpand ? "打开限时释放快捷控制" :
-            owner._boostMinutes == Duration ? "当前启用" : "按 Enter 启用此时长";
-        public override AccessibleStates State => (IsMode && index == SelectedMode ? AccessibleStates.Selected : AccessibleStates.None) |
-            (owner.ContainsFocus && owner._focus == index ? AccessibleStates.Focused : AccessibleStates.None);
+        private readonly WidgetForm _owner;
+        private readonly int _index;
+        public WidgetItemAccessibleObject(WidgetForm owner, int index) { _owner = owner; _index = index; }
+        public override string? Name { get => _index == Disc ? "电量与整机放电" : _owner.ItemTitle(_index); set { } }
+        public override AccessibleRole Role => AccessibleRole.PushButton;
+        public override AccessibleObject? Parent => _owner.AccessibilityObject;
+        public override string? DefaultAction => _index == Disc ? "显示或收起读数" : _owner.ItemTitle(_index);
+        public override string? Description => _index == Disc ? Readings.Readout : _index >= FirstDuration ? Readings.Boost : null;
+        public override AccessibleStates State => (_index < Expand && _index == Readings.Preference ? AccessibleStates.Selected : AccessibleStates.None) |
+            (_owner._keyboard && _owner._focus == _index ? AccessibleStates.Focused : AccessibleStates.None) |
+            (_owner.Available(_index) ? AccessibleStates.Focusable : AccessibleStates.Unavailable);
         public override Rectangle Bounds
         {
             get
             {
-                RectangleF bounds = BoundsDip;
-                Point topLeft = owner.PointToScreen(new Point((int)Math.Floor(bounds.Left * owner.ScaleFactor), (int)Math.Floor(bounds.Top * owner.ScaleFactor)));
-                Point bottomRight = owner.PointToScreen(new Point((int)Math.Ceiling(bounds.Right * owner.ScaleFactor), (int)Math.Ceiling(bounds.Bottom * owner.ScaleFactor)));
-                return Rectangle.FromLTRB(topLeft.X, topLeft.Y, bottomRight.X, bottomRight.Y);
+                if (_index >= _owner.Count || _owner.IsDisposed) return Rectangle.Empty;
+                var rect = _owner._targets[_index];
+                float scale = _owner.ScaleFactor;
+                return _owner.RectangleToScreen(Rectangle.Round(new RectangleF(rect.X * scale, rect.Y * scale, rect.Width * scale, rect.Height * scale)));
             }
         }
-        public override void DoDefaultAction()
-        {
-            if (IsMode) { owner.Choose(index); owner._focus = index; owner.Redraw(); }
-            else if (IsExpand) { owner._focus = 3; owner.TogglePanel(); }
-            else if (IsDisc) { owner._pinned = !owner._pinned; owner.Redraw(); }
-            else _ = owner.SendBoostAsync(owner._boostMinutes == Duration ? 0 : Duration);
-        }
-
+        public override void DoDefaultAction() => _owner.InvokeItem(_index);
     }
 
-    private void Choose(int index) => Style.Send(new { Bias = (index - 1) * 2 });
-    private void TogglePanel()
+    protected override void OnVisibleChanged(EventArgs e)
     {
-        _panelOpen = !_panelOpen;
-        _focus = _panelOpen ? 5 : 3;
-        _hover = true;
-        SetLayout(_layout);
-        AccessibilityNotifyClients(AccessibleEvents.Reorder, -1);
+        base.OnVisibleChanged(e);
+        _last = "";
+        if (Visible) { Redraw(); Remember(); }
+        else Dismiss();
     }
-    private async Task SendBoostAsync(int minutes)
+    protected override void OnDeactivate(EventArgs e)
     {
-        string? error = await PilotState.Send(new { BoostMinutes = minutes });
-        if (IsDisposed) return;
-        _boostStatus = error ?? "";
-        if (error is null) _boostMinutes = minutes;
-        Redraw();
+        base.OnDeactivate(e);
+        Dismiss();
     }
-    public void SetTheme(bool silk) { _silk = silk; Redraw(); }
-    public void SetLayout(string layout)
+    protected override void OnMouseLeave(EventArgs e)
     {
-        _layout = layout;
-        int boostArea = _panelOpen
-            ? Math.Max(82, (int)Math.Ceiling(Math.Max(44, 44 * DeviceDpi / 96f / ScaleFactor)) + 26)
-            : 0;
-        int w = Small ? 374 : 736, h = Small ? 198 + boostArea : Detail ? 512 : 420;
-        var area = Screen.FromPoint(IsHandleCreated ? Location : Cursor.Position).WorkingArea;
-        int right = IsHandleCreated ? Right : area.Right - 24;
-        ClientSize = new Size((int)Math.Round(w * ScaleFactor), (int)Math.Round(h * ScaleFactor));
-        Location = new Point(Math.Clamp(right - Width, area.Left, Math.Max(area.Left, area.Right - Width)),
-            Math.Clamp(IsHandleCreated ? Top : area.Top + 44, area.Top, Math.Max(area.Top, area.Bottom - Height)));
-        Redraw();
+        base.OnMouseLeave(e);
+        _hot = -1;
+        if (_drag == null && !ClientRectangle.Contains(PointToClient(Cursor.Position))) Dismiss();
+        else Redraw();
     }
-    public void ToggleClickThrough()
-    {
-        _through = !_through;
-        _hover = false;
-        if (IsHandleCreated) { UpdateStyles(); Redraw(); }
-    }
-    protected override void OnVisibleChanged(EventArgs e) { base.OnVisibleChanged(e); Redraw(); }
-    protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); _hover = true; Redraw(); }
-    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); _hover = false; Redraw(); }
-    protected override void OnActivated(EventArgs e) { base.OnActivated(e); Redraw(); }
-    protected override void OnDeactivate(EventArgs e) { base.OnDeactivate(e); Redraw(); }
     protected override void OnMouseDown(MouseEventArgs e)
     {
-        if (e.Button == MouseButtons.Left && !_through) Focus();
-        if (e.Button == MouseButtons.Left) { _drag = e.Location; _moved = false; }
         base.OnMouseDown(e);
+        if (e.Button != MouseButtons.Left || Through) return;
+        _drag = e.Location;
+        _moved = false;
+        _keyboard = false;
+        _hot = TargetAt(e.Location);
+        Redraw();
     }
     protected override void OnMouseMove(MouseEventArgs e)
     {
-        if (_drag is { } start && e.Button == MouseButtons.Left && (Math.Abs(e.X-start.X)+Math.Abs(e.Y-start.Y)>4 || _moved))
+        base.OnMouseMove(e);
+        if (Through) return;
+        if (_drag is { } start && e.Button == MouseButtons.Left &&
+            (_moved || Math.Abs(e.X - start.X) + Math.Abs(e.Y - start.Y) > 5 * ScaleFactor))
         {
             _moved = true;
             Location = new Point(Left + e.X - start.X, Top + e.Y - start.Y);
+            return;
         }
-        base.OnMouseMove(e);
+        int next = TargetAt(e.Location);
+        if (_hot == next && !_keyboard) return;
+        _keyboard = false;
+        _hot = next;
+        Redraw();
     }
     protected override void OnMouseUp(MouseEventArgs e)
     {
+        var start = _drag;
         _drag = null;
         base.OnMouseUp(e);
-        if (_moved || e.Button != MouseButtons.Left) return;
-        float x = e.X / ScaleFactor, y = e.Y / ScaleFactor;
-        RectangleF expand = ExpandBounds();
-        if (expand.Contains(x, y))
+        if (Through || e.Button != MouseButtons.Left || start == null) return;
+        if (_moved)
         {
-            TogglePanel();
-            return;
+            Location = Within(Screen.FromControl(this).WorkingArea, Location);
+            Remember();
         }
-        RectangleF disc = DiscBounds();
-        if (disc.Contains(x, y)) { _pinned = !_pinned; Redraw(); return; }
-        RectangleF[] modes = ModeBounds();
-        for (int i = 0; i < modes.Length; i++)
-            if (modes[i].Contains(x, y)) { Choose(i); _focus = i; Redraw(); return; }
-        if (_panelOpen)
-        {
-            int[] durations = { 5, 15, 30, 60 };
-            RectangleF[] buttons = BoostBounds();
-            for (int i = 0; i < buttons.Length; i++)
-                if (buttons[i].Contains(x, y))
-                {
-                    int requested = _boostMinutes == durations[i] ? 0 : durations[i];
-                    _ = SendBoostAsync(requested);
-                    return;
-                }
-        }
+        else if (TargetAt(start.Value) == TargetAt(e.Location)) InvokeItem(TargetAt(e.Location));
     }
+    private int TargetAt(Point p) => Array.FindIndex(_targets, target => target.Contains(p.X / ScaleFactor, p.Y / ScaleFactor));
     protected override void OnMouseDoubleClick(MouseEventArgs e)
     {
-        if (e.Button == MouseButtons.Left) { _moved = true; _openCenter?.Invoke(); }
+        if (e.Button == MouseButtons.Left && TargetAt(e.Location) == Disc)
+        {
+            _drag = null;
+            _openCenter?.Invoke();
+        }
         base.OnMouseDoubleClick(e);
     }
     protected override bool ProcessCmdKey(ref Message msg, Keys keys)
     {
-        if (keys == Keys.Escape) { _panelOpen = _pinned = false; Redraw(); return true; }
-        if (keys == Keys.Enter)
+        if (Through) return base.ProcessCmdKey(ref msg, keys);
+        if (keys == Keys.Escape) { Dismiss(); return true; }
+        if (keys is Keys.Enter or Keys.Space)
         {
-            if (_focus == 3)
-            {
-                TogglePanel();
-            }
-            else if (_focus == 4) { _pinned = !_pinned; Redraw(); }
-            else if (_focus >= 5) _ = SendBoostAsync(new[] { 5, 15, 30, 60 }[_focus - 5]);
-            else Choose(_focus);
-            Redraw();
+            _keyboard = true;
+            InvokeItem(_focus);
             return true;
         }
         if (keys is Keys.Tab or (Keys.Shift | Keys.Tab) or Keys.Right or Keys.Left or Keys.Down or Keys.Up)
         {
-            int count = _panelOpen ? 9 : 5;
             bool previous = keys is Keys.Left or Keys.Up or (Keys.Shift | Keys.Tab);
-            _focus = (_focus + (previous ? count - 1 : 1)) % count;
+            _keyboard = true;
+            do { _focus = (_focus + (previous ? Count - 1 : 1)) % Count; } while (!Available(_focus));
+            AccessibilityNotifyClients(AccessibleEvents.Focus, _focus + 1);
             Redraw();
             return true;
         }
         return base.ProcessCmdKey(ref msg, keys);
     }
 
-    private static double? Number(string path) => double.TryParse(PilotState.Get(path), NumberStyles.Float,
-        CultureInfo.InvariantCulture, out double n) && double.IsFinite(n) ? n : null;
-    private static double? Battery()
+    private string Hint()
     {
-        double? full = Number("Energy.FullWh"), left = Number("Energy.RemainingWh");
-        if (full > 0 && left >= 0 && left <= full) return Math.Round(left.Value * 100 / full.Value);
-        return Number("BatteryPercent") is >= 0 and <= 100 ? Number("BatteryPercent") : null;
+        if (!Readings.Connected) return PilotState.SnapshotStatus;
+        if (PilotState.Notice.Length > 0 && !Through) return PilotState.Notice;
+        if (PilotState.GetBool("Diagnostics.ThermalHold")) return "温度保护中";
+        if (Highlight is >= 0 and < Expand) return Preferences[Highlight] + "偏好  ·  离电开盖";
+        if (Highlight == Disc || _pinned) return Readings.Age(Readings.BatteryMode ? "Energy.SampledUtc" : "UpdatedAt");
+        if (Highlight >= 0) return ItemTitle(Highlight);
+        if (Readings.BatteryMode && Readings.Battery is <= 15) return "电量偏低";
+        return "";
     }
-    private static double? SmoothedWatts()
+
+    private static string[] Details()
     {
-        if (Number("Energy.Watts") is not > 0) return null;
-        if (PilotState.Data["History"] is JsonArray samples)
-        {
-            var recent = samples.Reverse().Take(5).TakeWhile(s => s?["Watts"] != null).Select(s => s!["Watts"]!.GetValue<double>()).ToArray();
-            if (recent.Length > 0) return recent.Average();
-        }
-        return Number("Energy.Watts");
+        string Metric(string path, string unit, string format = "0.0") => Readings.Value(path) is double n ? n.ToString(format) + unit : "—";
+        var cpu = Metric("Sensors.CoreWatts", " W", "0.00");
+        var apu = Metric("Sensors.PackageWatts", " W");
+        var temp = Metric("Sensors.Temp", " °C");
+        var cc6 = Metric("Sensors.Cc6", "%");
+        string tier = Readings.Tier(PilotState.Get("LoadTier"));
+        return new[] { $"16 核 {cpu}    ·    APU FAST {apu}", $"{tier}    ·    Tctl {temp}    ·    CC6 {cc6}" };
     }
-    private void RefreshData()
+
+    internal void RefreshData()
     {
-        if (!Visible) return;
-        string signature = string.Join('|', Battery(), Number("Energy.Watts")?.ToString("F1"), Number("MinutesLeft"),
-            Number("Energy.ChargeWatts") > 0, PilotState.Get("PowerSource"), PilotState.Get("Options.Bias"), PilotState.Get("Options.BoostUntilUtc"),
-            PilotState.Get("Diagnostics.ThermalHold"), Detail ? PilotState.Get("UpdatedAt") : "");
-        if (_last == signature) return;
-        _last = signature;
+        if (!IsHandleCreated || IsDisposed || !Visible || CanRefresh?.Invoke() == false) return;
         Redraw();
     }
     private void Redraw()
     {
-        if (!IsHandleCreated || !Visible || IsDisposed) return;
+        if (!IsHandleCreated || IsDisposed || !Visible) return;
+        string signature = string.Join('|', LayoutName, Silk, Through, Size, Highlight, _keyboard, _panelOpen,
+            Readings.Battery, Readings.HaloWatts()?.ToString("F1"), Readings.Preference, Readings.BoostEnd, Hint(),
+            ShowReadout ? Readings.Readout : "", ShowReadout && Detail ? string.Join('|', Details()) : "");
+        if (signature == _last) return;
         using var surface = Render();
         Present(surface);
+        _last = signature;
         Paints++;
     }
-    private RectangleF DiscBounds() => Small ? new RectangleF(119, 4, 136, 136) : new RectangleF(274, 20, 188, 188);
-    private RectangleF ExpandBounds()
-    {
-        float minimumDip = 44 * DeviceDpi / 96f / ScaleFactor;
-        float size = Math.Max(Small ? 50 : 52, minimumDip);
-        return Small ? new RectangleF(337 - size / 2, 33 - size / 2, size, size) :
-            new RectangleF(666 - size / 2, 38 - size / 2, size, size);
-    }
-    private RectangleF[] ModeBounds() => Small
-        ? ModeBounds(187, 168)
-        : ModeBounds(368, 252);
-    private RectangleF[] ModeBounds(float center, float y)
-    {
-        float size = Math.Max(52, 44 * DeviceDpi / 96f / ScaleFactor);
-        float spacing = Math.Max(Small ? 58 : 66, size + 6);
-        return Enumerable.Range(0, 3).Select(i => new RectangleF(center + (i - 1) * spacing - size / 2, y - size / 2, size, size)).ToArray();
-    }
-    private RectangleF[] BoostBounds()
-    {
-        float size = Math.Max(44, 44 * DeviceDpi / 96f / ScaleFactor);
-        float spacing = size + 8;
-        float center = Width / ScaleFactor / 2;
-        return Enumerable.Range(0, 4).Select(i => new RectangleF(center + (i - 1.5f) * spacing - size / 2, Small ? 216 : 288, size, size)).ToArray();
-    }
-
     internal Bitmap Render(bool preview = false)
     {
         var bmp = new Bitmap(Width, Height, PixelFormat.Format32bppPArgb);
         using var g = Graphics.FromImage(bmp);
-        g.Clear(preview ? Color.Black : Color.FromArgb(1, 0, 0, 0));
+        g.Clear(preview ? Color.Black : Color.Transparent);
         g.ScaleTransform(ScaleFactor, ScaleFactor);
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        var battery = Battery();
-        bool dc = PilotState.Get("PowerSource") == "BAT";
-        double? watts = dc ? SmoothedWatts() : null;
-        RectangleF disc = DiscBounds();
-        OrbitArt.Disc(g, disc, battery is double b ? (float)b : null, watts is double w ? (float)w : null, _silk);
-
-        int selected = Math.Clamp(Math.Sign(PilotState.GetInt("Options.Bias")) + 1, 0, 2);
-        OrbitGlyph[] glyphs = { OrbitArt.Mode(0), OrbitArt.Mode(1), OrbitArt.Mode(2) };
-        RectangleF[] modes = ModeBounds();
-        for (int i = 0; i < modes.Length; i++)
+        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+        if (!Through && !preview)
         {
-            RectangleF bounds = modes[i];
-            var center = new PointF(bounds.X + bounds.Width / 2, bounds.Y + bounds.Height / 2);
-            if (i == selected) OrbitArt.Dot(g, new PointF(center.X, bounds.Bottom - 5), 2.1f, Ink);
-            if (ContainsFocus && _focus == i) OrbitArt.FocusArc(g, bounds, Color.FromArgb(150, 210, 226, 255));
-            OrbitArt.Draw(g, glyphs[i], new RectangleF(center.X - 12, center.Y - 12, 24, 24), i == selected ? Ink : Dim);
+            using var hitTest = new SolidBrush(Color.FromArgb(1, 0, 0, 0));
+            // Keep pointer tracking across the transparent gaps leading to the duration row.
+            if (_panelOpen) g.FillRectangle(hitTest, 0, 0, _width, Height / ScaleFactor);
+            else g.FillRectangles(hitTest, _targets);
         }
-
-        RectangleF expand = ExpandBounds();
-        OrbitArt.Draw(g, OrbitGlyph.Sliders, new RectangleF(expand.X + 14, expand.Y + 14, 22, 22), ControlsShown ? Ink : Dim);
-        if (ContainsFocus && _focus == 3) OrbitArt.FocusArc(g, expand, Color.FromArgb(150, 210, 226, 255));
-        Point mouse = PointToClient(Cursor.Position);
-        bool showReadout = _pinned || _hover && disc.Contains(mouse.X / ScaleFactor, mouse.Y / ScaleFactor);
-        if (showReadout) DrawReadout(g, disc, battery, watts, dc);
-        if (ContainsFocus && _focus < 3) DrawMessage(g, Preferences[_focus], Small ? 164 : 347, Small ? 126 : 281);
-        else if (_hover && modes.Any(bounds => bounds.Contains(mouse.X / ScaleFactor, mouse.Y / ScaleFactor)))
+        var disc = _targets[Disc];
+        OrbitArt.Disc(g, disc, Readings.Battery, Readings.HaloWatts(), Silk);
+        if (ShowReadout) OrbitDiscView.DrawReadout(g, disc);
+        for (int i = 0; i < Count; i++)
         {
-            int index = Array.FindIndex(modes, bounds => bounds.Contains(mouse.X / ScaleFactor, mouse.Y / ScaleFactor));
-            DrawMessage(g, Preferences[index], Small ? 164 : 347, Small ? 126 : 281);
+            var bounds = _targets[i];
+            var center = new PointF(bounds.Left + bounds.Width / 2, bounds.Top + bounds.Height / 2);
+            if (_keyboard && _focus == i) OrbitArt.FocusArc(g, bounds, Style.Fg);
+            if (i == Disc) continue;
+            bool selected = i < Expand ? i == Readings.Preference : i == Expand && Readings.BoostEnd != null;
+            bool active = selected || Highlight == i;
+            Color ink = !Through && !Available(i) ? Color.FromArgb(97, 103, 115) : active ? Style.Fg : Style.Dim;
+            if (i >= FirstDuration && i < Cancel)
+                DrawText(g, Durations[i - FirstDuration].ToString(), center, ink, 14);
+            else
+            {
+                var glyph = i < Expand ? OrbitArt.Mode(i) : i == Cancel ? OrbitGlyph.Cancel : OrbitGlyph.Timer;
+                float side = bounds.Height * (selected ? .51f : .44f);
+                OrbitArt.Draw(g, glyph, new RectangleF(center.X - side / 2, center.Y - side / 2, side, side), ink);
+            }
+            if (selected)
+            {
+                var point = new PointF(center.X, bounds.Bottom - 5);
+                OrbitArt.Dot(g, point, 4.5f, Color.FromArgb(40, 200, 225, 255));
+                OrbitArt.Dot(g, point, 2, Style.Fg);
+            }
         }
-        else if (ContainsFocus && _focus == 3) DrawMessage(g, "快捷控制", Small ? 292 : 628, Small ? 58 : 64);
-        else if (ContainsFocus && _focus == 4) OrbitArt.FocusArc(g, disc, Color.FromArgb(150, 210, 226, 255));
-        else if (ContainsFocus && _focus >= 5) DrawMessage(g, $"限时释放 {new[] { 5, 15, 30, 60 }[_focus - 5]} 分钟", Small ? 130 : 300, Small ? 204 : 278);
-        else if (_hover && expand.Contains(mouse.X / ScaleFactor, mouse.Y / ScaleFactor))
-            DrawMessage(g, "快捷控制", Small ? 292 : 628, Small ? 58 : 64);
-        if (_panelOpen) DrawBoost(g);
-        if (Detail && showReadout) DrawDetails(g);
+        string hint = Hint();
+        bool warning = !Readings.Connected || PilotState.Error || hint is "温度保护中" or "电量偏低";
+        if (hint.Length > 0) DrawText(g, hint, new PointF(_width / 2, _hintY), warning ? Style.Amber : Style.Dim);
+        if (ShowReadout && Detail)
+        {
+            string[] lines = Details();
+            DrawText(g, lines[0], new PointF(_width / 2, _hintY + 26), Style.Fg);
+            DrawText(g, lines[1], new PointF(_width / 2, _hintY + 49), Style.Dim);
+        }
+        if (_panelOpen)
+        {
+            var title = Readings.BoostEnd == null ? "限时释放  ·  分钟" : Readings.Boost;
+            DrawText(g, title, new PointF(_width / 2, _targets[FirstDuration].Top - 13), Style.Fg);
+        }
         return bmp;
     }
 
-    private void DrawReadout(Graphics g, RectangleF disc, double? battery, double? watts, bool dc)
+    private void DrawText(Graphics g, string text, PointF center, Color color, int size = 12)
     {
-        using var font = new Font("Microsoft YaHei UI", 12, GraphicsUnit.Pixel);
-        string percent = battery.HasValue ? $"{battery:0}%" : "电量未知";
-        string power = watts.HasValue ? $"{watts:0.0} W" : "功率未知";
-        double? minutesLeft = Number("MinutesLeft");
-        string time = dc && minutesLeft is >= 0 and < 6000
-            ? $"{(int)minutesLeft.Value / 60} 小时 {(int)minutesLeft.Value % 60} 分"
-            : PilotState.GetBool("Diagnostics.ThermalHold") ? "温度保护" : "";
-        string readout = string.Join("   ·   ", new[] { percent, time, power }.Where(value => !string.IsNullOrWhiteSpace(value)));
-        SizeF size = g.MeasureString(readout, font);
-        g.DrawString(readout, font, Brushes.Gainsboro, disc.Left + (disc.Width - size.Width) / 2, disc.Bottom - 28);
-    }
-
-    private void DrawBoost(Graphics g)
-    {
-        float center = Width / ScaleFactor / 2;
-        OrbitArt.Draw(g, OrbitGlyph.Timer, new RectangleF(center - 140, Small ? 226 : 298, 24, 24), Dim);
-        int[] durations = { 5, 15, 30, 60 };
-        RectangleF[] bounds = BoostBounds();
-        using var font = new Font("Segoe UI", 13, GraphicsUnit.Pixel);
-        for (int i = 0; i < durations.Length; i++)
-        {
-            RectangleF box = bounds[i];
-            string value = durations[i].ToString(CultureInfo.InvariantCulture);
-            SizeF size = g.MeasureString(value, font);
-            g.DrawString(value, font, _boostMinutes == durations[i] ? Brushes.White : Brushes.Silver,
-                box.X + (box.Width - size.Width) / 2, box.Y + (box.Height - size.Height) / 2);
-            if (_boostMinutes == durations[i]) OrbitArt.Dot(g, new PointF(box.Right - 5, box.Top + 5), 2, Ink);
-            if (ContainsFocus && _focus == i + 5) OrbitArt.FocusArc(g, box, Color.FromArgb(150, 210, 226, 255));
-        }
-        if (_boostStatus.Length > 0) DrawMessage(g, _boostStatus, center - 85, Small ? 258 : 348);
-        else if (_boostMinutes > 0) DrawMessage(g, $"限时释放 {_boostMinutes} 分钟", center - 70, Small ? 258 : 348);
-    }
-
-    private static void DrawDetails(Graphics g)
-    {
-        using var font = new Font("Microsoft YaHei UI", 13, GraphicsUnit.Pixel);
-        string Metric(string path) => Number(path)?.ToString("F1") ?? "—";
-        g.DrawString($"CPU {Metric("Sensors.CoreWatts")} W   SoC {Metric("Sensors.PackageWatts")} W   {Metric("Sensors.Temp")} °C   CC6 {Metric("Sensors.Cc6")} %", font, Brushes.Gainsboro, 50, 425);
-        DrawMessage(g, PilotState.Get("ActiveScenarioLabel") + "   ·   " + PilotState.Get("LoadTier"), 50, 455);
-    }
-
-    private static void DrawMessage(Graphics g, string message, float x, float y)
-    {
-        using var font = new Font("Microsoft YaHei UI", 12, GraphicsUnit.Pixel);
-        g.DrawString(message, font, Brushes.Gainsboro, x, y);
+        using var font = new Font("Microsoft YaHei UI", size * Math.Max(1, _zoom / 100f), GraphicsUnit.Pixel);
+        using var ink = new SolidBrush(color);
+        using var format = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center,
+            Trimming = StringTrimming.EllipsisCharacter, FormatFlags = StringFormatFlags.NoWrap };
+        float width = Math.Min(_width - 4, 2 * Math.Min(center.X, _width - center.X));
+        var rect = new RectangleF(center.X - width / 2, center.Y - 15, width, 30);
+        using var shadow = new SolidBrush(Color.FromArgb(205, Color.Black));
+        var offset = rect;
+        offset.Offset(0, 1);
+        g.DrawString(text, font, shadow, offset, format);
+        g.DrawString(text, font, ink, rect, format);
     }
 
     private void Present(Bitmap bitmap)
@@ -420,6 +494,7 @@ internal sealed class WidgetForm : Form
         if (disposing)
         {
             PilotState.Changed -= RefreshData;
+            ContextMenuStrip?.Dispose();
         }
         base.Dispose(disposing);
     }

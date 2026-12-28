@@ -15,11 +15,13 @@ internal sealed class CenterForm : Form
         }
         public List<object> Items { get; } = new();
         public event EventHandler? SelectedIndexChanged;
+        [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
         public object? SelectedItem
         {
             get => _selected < 0 ? null : Items[_selected];
             set => SelectedIndex = value == null ? -1 : Items.IndexOf(value);
         }
+        [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
         public int SelectedIndex
         {
             get => _selected;
@@ -27,28 +29,43 @@ internal sealed class CenterForm : Form
             {
                 if (_selected == value) return;
                 _selected = value;
-                Text = Caption(SelectedItem) + "   ▾";
+                Text = Caption(SelectedItem);
+                AccessibleDescription = Text;
                 SelectedIndexChanged?.Invoke(this, EventArgs.Empty);
             }
         }
         public ChoiceButton()
         {
             Height = 44;
+            Plain = true;
+            AccessibleRole = AccessibleRole.ComboBox;
             Click += (_, _) =>
             {
-                var menu = Eclipse.Menu();
-                foreach (var item in Items)
-                {
-                    var entry = new ToolStripMenuItem(Caption(item)) { Checked = Equals(item, SelectedItem) };
-                    entry.Click += (_, _) => SelectedItem = item;
-                    menu.Items.Add(entry);
-                }
+                var menu = CreateMenu();
                 menu.Closed += (_, _) => { if (IsHandleCreated) BeginInvoke((Action)menu.Dispose); else menu.Dispose(); };
                 menu.Show(this, 0, Height);
             };
         }
+        internal ContextMenuStrip CreateMenu()
+        {
+            var menu = Eclipse.Menu();
+            foreach (var item in Items)
+            {
+                var entry = new ToolStripMenuItem(Caption(item)) { Checked = Equals(item, SelectedItem) };
+                entry.Click += (_, _) => SelectedItem = item;
+                menu.Items.Add(entry);
+            }
+            return menu;
+        }
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            float unit = Height / 44f;
+            float x = Width - unit * 13, y = Height * .5f;
+            using var pen = new Pen(Style.Dim, 1.4f * unit);
+            e.Graphics.DrawLines(pen, new PointF[] { new(x - 3 * unit, y - unit), new(x, y + 2 * unit), new(x + 3 * unit, y - unit) });
+        }
     }
-
     private static readonly string[] Tiers = { "Idle", "Light", "Work", "Compute", "Graphics" };
     private static readonly string[] Scenes =
     {
@@ -63,10 +80,33 @@ internal sealed class CenterForm : Form
     };
     private readonly Panel _body = new() { Dock = DockStyle.Fill };
     private readonly List<NavButton> _pages = new();
-    private readonly Dictionary<string, Button> _sceneButtons = new();
-    private readonly Dictionary<int, Button> _biasButtons = new();
+    private readonly Dictionary<string, OrbitButton> _sceneButtons = new();
+    private readonly Dictionary<int, OrbitButton> _biasButtons = new();
+    private readonly Dictionary<string, OrbitButton> _modes = new();
+    private readonly Dictionary<string, QuietSwitch> _switches = new();
+    private readonly List<(Control Owner, Action<bool> Apply)> _syncActions = new();
+    private FlowLayoutPanel? _clearConfirm;
+    private Button? _clearAsk;
+    private string? _clearingApp;
+    private readonly List<(int Minutes, Button Button)> _boostButtons = new();
+    private readonly Dictionary<string, int> _sceneBefore = new();
+    private int _loadedBias;
+    private readonly record struct EditorValues(string Tier, int Minutes, int Charge, int Refresh, int Fps);
+    private EditorValues? _lastEditors;
+    private OrbitButton? _undoScene;
+    private FlowLayoutPanel? _rollbackConfirm;
+    private Button? _rollbackAsk, _exportAsk;
+    private FlowLayoutPanel? _exportConfirm;
     private int _selectedPage;
-    private OrbitDiscView? _orbitDisc;
+    private OrbitPanel? _quickOrbit, _overviewOrbit;
+    private HistoryGraph? _overviewGraph;
+    private Control? _sourceDetails;
+    private FlowLayoutPanel? _overviewPage, _sourcesPage;
+    private OrbitButton? _sourcesBack;
+    private ActionButton? _detailsButton;
+    private int _returnIndex = -1;
+    private bool _layoutBusy;
+    internal int CurrentPage => _selectedPage;
     internal int TabCount => _pages.Count;
     private readonly Dictionary<string, Label> _live = new(StringComparer.Ordinal);
     private readonly List<(string Key, Label View)> _readings = new();
@@ -78,7 +118,8 @@ internal sealed class CenterForm : Form
     private readonly NumberField _fps = new(30, 180, 5, 60);
     private readonly NumberField _sceneBias = new(-2, 2, 1, 0);
     private readonly ChoiceButton _scene = new() { Width = 210 };
-    private readonly TextBox _appId = new() { Width = 305, MaxLength = 32, PlaceholderText = "32 位本地 AppId" };
+    private readonly ChoiceButton _category = new() { Width = 156 };
+    private static readonly string[] Categories = { "auto", "game", "video", "browser", "development", "remote", "office", "other" };
     private readonly Label _sceneCaption = Style.Label("", 9, false, Style.Dim);
     private readonly HistoryGraph _historyGraph = new() { Height = 176, Dock = DockStyle.Top, Margin = new Padding(4, 8, 4, 12) };
     private readonly DataGridView _coreGrid = new()
@@ -91,26 +132,43 @@ internal sealed class CenterForm : Form
         MultiSelect = false, EnableHeadersVisualStyles = false
     };
 
+    protected override bool ShowWithoutActivation => PilotState.PreviewMode || Opacity == 0;
+
+    internal Size InitialClientSize => _quick ? new Size(392, 418) : new Size(1072, 686);
+
     public CenterForm(bool quick = false)
     {
+        // Keep the 96-DPI design size until all descendants exist. An early layout would
+        // consume the DPI change before the programmatically built children are added.
+        SuspendLayout();
         _quick = quick;
-        Text = quick ? "ROGX Pilot · 快捷面板" : "ROGX Pilot · 控制中心";
+        Text = (quick ? "ROGX Pilot · 快捷面板" : "ROGX Pilot · 控制中心") +
+            (PilotState.PreviewMode ? " · 本机预览" : "");
         BackColor = Style.Bg;
         ForeColor = Style.Fg;
         Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Regular, GraphicsUnit.Point);
-        AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
-        MinimumSize = quick ? new Size(400, 430) : new Size(700, 510);
-        Size = quick ? new Size(430, 460) : new Size(1040, 790);
+        AutoScaleDimensions = new SizeF(96, 96);
+        MinimumSize = quick ? new Size(336, 410) : new Size(376, 450);
+        ClientSize = InitialClientSize;
         StartPosition = FormStartPosition.CenterScreen;
 
         var icon = TrayApp.TrayIcon();
         Icon = icon;
         Disposed += (_, _) => icon.Dispose();
-        Disposed += (_, _) => _quickTips.Dispose();
-        _appId.BackColor = Eclipse.Surface;
-        _appId.ForeColor = Style.Fg;
-        _appId.BorderStyle = BorderStyle.FixedSingle;
+        Disposed += (_, _) =>
+        {
+            _quickTips.Dispose();
+            if (_quick)
+            {
+                _navigation.Dispose();
+                _category.Dispose();
+                _coreGrid.Dispose();
+                _historyGraph.Dispose();
+                _sceneBias.Dispose();
+                _sceneCaption.Dispose();
+            }
+        };
         _coreGrid.DefaultCellStyle.BackColor = Style.Card;
         _coreGrid.DefaultCellStyle.ForeColor = Style.Fg;
         _coreGrid.ColumnHeadersDefaultCellStyle.BackColor = Style.Bg;
@@ -121,29 +179,77 @@ internal sealed class CenterForm : Form
         _coreGrid.DefaultCellStyle.SelectionForeColor = Style.Fg;
         _coreGrid.ColumnHeadersBorderStyle = DataGridViewHeaderBorderStyle.None;
         _coreGrid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.AllCells;
+        _coreGrid.ScrollBars = ScrollBars.None;
+        _coreGrid.DefaultCellStyle.Padding = new Padding(3, 4, 3, 4);
         _coreGrid.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.AutoSize;
         Eclipse.DarkScroll(_coreGrid);
+        Disposed += (_, _) => _scene.Dispose();
         ReadInitialOptions();
         BuildInterface();
+        ResumeLayout(true);
+        LayoutRail();
         SelectPage(0);
+        bool minimized = false;
+        Resize += (_, _) =>
+        {
+            bool restore = minimized && WindowState != FormWindowState.Minimized;
+            minimized = WindowState == FormWindowState.Minimized;
+            if (restore) RefreshLiveState();
+        };
+        Shown += (_, _) =>
+        {
+            if (Opacity == 0) return;
+            var area = Screen.FromControl(this).WorkingArea;
+            if (Height > area.Height || Width > area.Width)
+            {
+                Size = new Size(Math.Min(Width, area.Width), Math.Min(Height, area.Height));
+                CenterToScreen();
+            }
+        };
         PilotState.Changed += StateChanged;
         Disposed += (_, _) => PilotState.Changed -= StateChanged;
+    }
+
+    protected override void OnVisibleChanged(EventArgs e)
+    {
+        // Hiding a top-level window need not deliver MouseLeave to its children.
+        if (!Visible) (_quickOrbit ?? _overviewOrbit)?.ResetInteraction();
+        base.OnVisibleChanged(e);
+        if (Visible) RefreshLiveState();
+    }
+
+    protected override void OnDeactivate(EventArgs e)
+    {
+        base.OnDeactivate(e);
+        // The orbit is transient. Preserve edits in a settings page and any pending acknowledgement.
+        if (_quick && _selectedPage == 0 && !PilotState.Sending && WindowState == FormWindowState.Normal && !Disposing)
+            Hide();
+    }
+
+    internal void SimulateScale(float factor)
+    {
+        if (!PilotState.PreviewMode || Math.Abs(factor - 1) < .001) return;
+        AutoScaleMode = AutoScaleMode.None;
+        var target = ClientSize;
+        void ScaleFont(Control parent, Font? inherited)
+        {
+            foreach (Control child in parent.Controls) ScaleFont(child, parent.Font);
+            if (parent is Label || !parent.Font.Equals(inherited))
+                parent.Font = new Font(parent.Font.FontFamily, parent.Font.Size * factor, parent.Font.Style, parent.Font.Unit);
+        }
+        ScaleFont(this, null);
+        Scale(new SizeF(factor, factor));
+        ClientSize = new Size((int)Math.Round(target.Width * factor), (int)Math.Round(target.Height * factor));
+        LayoutRail();
     }
 
     private void ReadInitialOptions()
     {
         foreach (string tier in Tiers) _tier.Items.Add(tier);
-        string initialTier = PilotState.Get("Options.ManualTier", "Work");
-        _tier.SelectedItem = _tier.Items.Contains(initialTier) ? initialTier : "Work";
-        _minutes.Value = Clamp(GetInt("Options.TargetMinutes", 0), 0, 720);
         _charge.Items.Add("自动");
         for (int limit = 60; limit <= 100; limit++) _charge.Items.Add($"{limit}%");
-        int chargeLimit = GetInt("Options.ChargeLimit", 0);
-        _charge.SelectedIndex = chargeLimit == 0 ? 0 : Math.Clamp(chargeLimit - 59, 1, 41);
         _refresh.Items.AddRange(new object[] { "自动", "60 Hz", "180 Hz" });
-        int refreshHz = GetInt("Options.RefreshHz", 0);
-        _refresh.SelectedIndex = refreshHz switch { 60 => 1, 180 => 2, _ => 0 };
-        _fps.Value = Clamp(GetInt("Options.TargetFps", 60), 30, 180);
+        SyncEditors();
 
         foreach (string scene in Scenes) _scene.Items.Add(scene);
         string activeScene = PilotState.Get("ActiveScenario", Scenes[0]);
@@ -151,7 +257,22 @@ internal sealed class CenterForm : Form
         _scene.SelectedIndexChanged += (_, _) => { LoadSelectedSceneBias(); RefreshSceneCaption(); };
         LoadSelectedSceneBias();
         RefreshSceneCaption();
-        _appId.Text = PilotState.Get("AppId", "");
+        foreach (var category in Categories) _category.Items.Add(category == "auto" ? "自动判断" : CategoryName(category));
+        _category.SelectedIndex = 0;
+    }
+
+    private void SyncEditors()
+    {
+        // The other panel may have saved a setting. Refresh only changed fields, preserving unrelated edits.
+        if (_lastEditors.HasValue && !Readings.Connected) return;
+        var next = new EditorValues(PilotState.Get("Options.ManualTier", "Work"), GetInt("Options.TargetMinutes", 0),
+            GetInt("Options.ChargeLimit", 0), GetInt("Options.RefreshHz", 0), GetInt("Options.TargetFps", 60));
+        if (_lastEditors?.Tier != next.Tier) _tier.SelectedItem = _tier.Items.Contains(next.Tier) ? next.Tier : "Work";
+        if (_lastEditors?.Minutes != next.Minutes) _minutes.Value = Clamp(next.Minutes, 0, 720);
+        if (_lastEditors?.Charge != next.Charge) _charge.SelectedIndex = next.Charge is >= 60 and <= 100 ? next.Charge - 59 : 0;
+        if (_lastEditors?.Refresh != next.Refresh) _refresh.SelectedIndex = next.Refresh switch { 60 => 1, 180 => 2, _ => 0 };
+        if (_lastEditors?.Fps != next.Fps) _fps.Value = Clamp(next.Fps, 30, 180);
+        _lastEditors = next;
     }
 
     protected override void OnHandleCreated(EventArgs e)
@@ -162,47 +283,30 @@ internal sealed class CenterForm : Form
 
     private void BuildInterface()
     {
-        var header = new PilotHeader { Dock = DockStyle.Top, Height = 80 };
-        var brand = Style.Label("ROGX Pilot", 16);
-        brand.Location = new Point(60, 22);
-        var logo = new Panel { Location = new Point(23, 23), Size = new Size(32, 32), BackColor = Style.Bg };
-        logo.Paint += (_, e) => TrayApp.DrawMark(e.Graphics, logo.Width);
-        var connection = Style.Label("等待状态", 9, false, Style.Fg);
-        var updated = Style.Label("", 9, false, Style.Dim);
-        _live["Connection"] = connection;
-        _live["Updated"] = updated;
-        brand.BackColor = connection.BackColor = updated.BackColor = Color.Transparent;
-        header.Controls.AddRange(new Control[] { logo, brand, connection, updated });
-        header.Layout += (_, _) =>
-        {
-            int right = header.ClientSize.Width - logo.Left;
-            brand.Visible = header.ClientSize.Width >= header.Height * 6;
-            connection.Location = new Point(right - connection.Width, header.Height / 5);
-            updated.Location = new Point(right - updated.Width, header.Height / 2);
-        };
-        var footer = Style.Label("—", 9, false, Style.Dim);
-        footer.Dock = DockStyle.Bottom;
-        footer.AutoSize = false;
-        footer.AutoEllipsis = true;
-        footer.Height = 37;
-        footer.TextAlign = ContentAlignment.MiddleLeft;
-        footer.Padding = new Padding(24, 0, 10, 0);
-        _live["Footer"] = footer;
         Controls.Add(_body);
-        Controls.Add(footer);
-        Controls.Add(_navigation);
-        Controls.Add(header);
         if (_quick)
         {
-            header.Visible = false;
-            _navigation.Visible = false;
-            footer.Visible = false;
-        }
-
-        if (_quick)
-        {
-            AddTab("快捷控制", BuildQuickControls());
+            _quickOrbit = new OrbitPanel(true, index =>
+            {
+                _returnIndex = index;
+                SelectPage(index switch { 0 => 2, 1 => 3, _ => 1 });
+                FirstFocusable(_body.Controls[_selectedPage])?.Focus();
+            }) { Dock = DockStyle.Fill };
+            AddTab("快捷控制", _quickOrbit);
             AddTab("概览", BuildOverview());
+            var timed = Page();
+            timed.Controls.Add(BackButton());
+            var boost = Card("限时性能释放");
+            AddLive(boost, "Boost", "当前状态");
+            boost.Controls.Add(BoostRow());
+            boost.Controls.Add(Style.Label("离电开盖时临时提升响应，到期恢复原偏好。", 9, false, Style.Dim));
+            timed.Controls.Add(boost);
+            AddTab("限时释放", timed);
+            var settings = (FlowLayoutPanel)BuildControls();
+            var back = BackButton();
+            settings.Controls.Add(back);
+            settings.Controls.SetChildIndex(back, 0);
+            AddTab("运行控制", settings);
         }
         else
         {
@@ -211,9 +315,65 @@ internal sealed class CenterForm : Form
             AddTab("场景配置", BuildScenes());
             AddTab("应用策略", BuildApplications());
             AddTab("历史与诊断", BuildDiagnostics());
+            _navigation.AutoSize = false;
+            _navigation.WrapContents = false;
+            Controls.Add(_navigation);
+            ClientSizeChanged += (_, _) => LayoutRail();
+            Shown += (_, _) => LayoutRail();
+            DpiChanged += (_, _) => LayoutRail();
+            LayoutRail();
         }
+        var footer = Style.Label("", 9, false, Style.Dim);
+        footer.AutoSize = false;
+        footer.AutoEllipsis = true;
+        footer.Dock = DockStyle.Bottom;
+        footer.TextAlign = _quick ? ContentAlignment.MiddleCenter : ContentAlignment.MiddleLeft;
+        footer.Height = 38;
+        footer.Padding = new Padding(_quick ? 6 : 24, 0, 8, 0);
+        footer.Visible = !_quick;
+        _live["Footer"] = footer;
+        Controls.Add(footer);
     }
 
+    private void LayoutRail()
+    {
+        if (_quick || _layoutBusy) return;
+        _layoutBusy = true;
+        try
+        {
+            _navigation.SuspendLayout();
+            int U(int dip) => UiScale.Units(this, dip);
+            bool wide = ClientSize.Width >= U(960);
+            _navigation.Dock = wide ? DockStyle.Left : DockStyle.Top;
+            _navigation.FlowDirection = wide ? FlowDirection.TopDown : FlowDirection.LeftToRight;
+            if (wide) _navigation.Width = U(80);
+            else _navigation.Height = U(60);
+            int step = Math.Min(U(68), (wide ? _navigation.Height : _navigation.Width) / Math.Max(TabCount, 1));
+            int side = U(50);
+            int lead = Math.Max(0, ((wide ? _navigation.Height : _navigation.Width) - step * TabCount) / 2);
+            _navigation.Padding = wide ? new Padding(U(15), lead, 0, 0) : new Padding(lead, U(5), 0, 0);
+            foreach (var button in _pages)
+            {
+                button.Size = new Size(side, side);
+                int gap = Math.Max(0, (step - side) / 2);
+                button.Margin = wide ? new Padding(0, gap, 0, gap) : new Padding(gap, 0, gap, 0);
+            }
+        }
+        finally { _navigation.ResumeLayout(); _layoutBusy = false; }
+    }
+
+    private OrbitButton BackButton()
+    {
+        var back = new OrbitButton(OrbitGlyph.Back, "返回快捷控制");
+        back.Click += (_, _) => BackToQuick();
+        return back;
+    }
+
+    private void BackToQuick()
+    {
+        SelectPage(0);
+        if (_returnIndex >= 0) _quickOrbit?.RestoreFocus(_returnIndex);
+    }
     private void AddTab(string title, Control content)
     {
         int index = TabCount;
@@ -230,6 +390,7 @@ internal sealed class CenterForm : Form
         var button = new NavButton(title, glyph);
         button.Click += (_, _) => SelectPage(index);
         _pages.Add(button);
+        _quickTips.SetToolTip(button, title);
         _navigation.Controls.Add(button);
         content.Visible = false;
         _body.Controls.Add(content);
@@ -237,7 +398,21 @@ internal sealed class CenterForm : Form
 
     internal void SelectPage(int index)
     {
+        if (index < 0 || index >= TabCount) return;
+        if (_selectedPage == 0 && index != 0) (_quickOrbit ?? _overviewOrbit)?.ResetInteraction();
+        if (_selectedPage != index) DismissClear(false);
+        if (_selectedPage != index && _rollbackConfirm != null) _rollbackConfirm.Visible = false;
+        if (_selectedPage != index && _exportConfirm != null) _exportConfirm.Visible = false;
         _selectedPage = index;
+        var page = _body.Controls[index];
+        // Measure the selected page before creating its child handles. This avoids a second
+        // layout and paint pass for each value as it replaces the placeholder text.
+        if (Visible && !page.IsHandleCreated && page is FlowLayoutPanel flow)
+        {
+            page.Size = _body.ClientSize;
+            FitCards(flow, preparing: true);
+            RefreshLiveState();
+        }
         for (int i = 0; i < TabCount; i++)
         {
             _pages[i].SetActive(i == index);
@@ -248,6 +423,31 @@ internal sealed class CenterForm : Form
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
     {
+        if (keyData == Keys.Escape)
+        {
+            if (_clearConfirm != null)
+            {
+                DismissClear(true);
+                return true;
+            }
+            if (_exportConfirm?.Visible == true)
+            {
+                _exportConfirm.Visible = false;
+                _exportAsk?.Focus();
+                return true;
+            }
+            if (_rollbackConfirm?.Visible == true)
+            {
+                _rollbackConfirm.Visible = false;
+                _rollbackAsk?.Focus();
+                return true;
+            }
+            if (_selectedPage == 0 && (_quickOrbit?.Dismiss() == true || _overviewOrbit?.Dismiss() == true)) return true;
+            if (_sourceDetails?.Visible == true) ToggleDetails();
+            else if (_quick && _selectedPage != 0) BackToQuick();
+            else Close();
+            return true;
+        }
         if (keyData == (Keys.Control | Keys.Tab) || keyData == (Keys.Control | Keys.Shift | Keys.Tab) ||
             (_quick && (keyData == (Keys.Alt | Keys.Right) || keyData == (Keys.Alt | Keys.Left))))
         {
@@ -271,369 +471,368 @@ internal sealed class CenterForm : Form
     private Control BuildOverview()
     {
         var page = Page();
-        if (_quick)
+        if (_quick) page.Controls.Add(BackButton());
+        var dashboard = new Panel { BackColor = Style.Bg, Margin = Padding.Empty };
+        _overviewOrbit = new OrbitPanel(false);
+        var summary = new Panel { BackColor = Style.Bg };
+        Label Headline(string key, int size, Color color)
         {
-            var back = new OrbitSymbolButton(OrbitGlyph.Back, "返回快捷控制")
-            {
-                Size = new Size(52, 52), Margin = new Padding(4, 2, 4, 8)
-            };
-            _quickTips.SetToolTip(back, "返回快捷控制。也可按 Alt+Left");
-            back.Click += (_, _) => SelectPage(0);
-            page.Controls.Add(back);
+            var label = Style.Label("", size, false, color);
+            label.AutoSize = false;
+            label.AutoEllipsis = true;
+            label.TextAlign = ContentAlignment.MiddleLeft;
+            _live[key] = label;
+            summary.Controls.Add(label);
+            return label;
         }
-        var state = Card("运行状态");
-        AddLive(state, "Decision", "当前策略");
-        AddLive(state, "Mode", "控制模式");
-        AddLive(state, "Scenario", "活动场景");
-        AddLive(state, "Owner", "功耗控制权");
-        AddLive(state, "Tier", "当前负载档");
-        AddLive(state, "Profile", "已应用配置");
-        AddLive(state, "Input", "前台输入");
-        AddLive(state, "Battery", "电池与供电");
-        page.Controls.Add(state);
+        var scenario = Headline("OverviewScene", 9, Style.Dim);
+        var remaining = Headline("OverviewEstimate", 13, Style.Fg);
+        var power = Headline("OverviewPower", 10, Style.Dim);
+        _overviewGraph = new HistoryGraph { BackColor = Style.Bg, SupplyView = true };
+        summary.Controls.Add(_overviewGraph);
+        var impact = Headline("Impact", 10, Style.Fg);
+        var action = Headline("OverviewAction", 9, Style.Dim);
+        _detailsButton = (ActionButton)Style.Button("查看来源", ToggleDetails);
+        _detailsButton.Plain = true;
+        _detailsButton.AutoSize = false;
+        _detailsButton.AccessibleName = "查看数据来源和调度详情";
+        summary.Controls.Add(_detailsButton);
+        dashboard.Controls.AddRange(new Control[] { _overviewOrbit, summary });
+        page.Controls.Add(dashboard);
 
-        var energy = Card("整机与处理器遥测");
-        AddLive(energy, "WholePower", "整机电池放电");
-        AddLive(energy, "Forecast", "续航估计");
-        AddLive(energy, "BatteryEnergy", "剩余 / 满充电量");
-        AddLive(energy, "CpuPower", "CPU 核心功率");
-        AddLive(energy, "PackagePower", "APU 整包 FAST PPT");
-        AddLive(energy, "SocPower", "SoC 独立功率");
-        AddLive(energy, "GpuPower", "GPU 独立功率");
-        AddLive(energy, "GpuLoad", "GPU / 计算 / 视频负载");
-        AddLive(energy, "Temperature", "温度与风扇");
-        page.Controls.Add(energy);
+        void Arrange()
+        {
+            if (!page.Visible || page.ClientSize.Width < 1) return;
+            int U(int dip) => UiScale.Units(this, dip);
+            int available = Math.Max(U(260), page.ClientSize.Width - page.Padding.Horizontal);
+            int width = Math.Min(U(1240), available);
+            bool narrow = ClientSize.Width < U(680);
+            int inset = Math.Max(0, (available - width) / 2);
+            int gutter = narrow ? U(12) : U(26);
+            int left = narrow ? width : (int)(width * .38);
+            int stackedOrbit = narrow && !_quick ? U(294) : 0;
+            int h = narrow ? stackedOrbit + U(_quick ? 340 : 370) : Math.Clamp(page.ClientSize.Height - page.Padding.Vertical, U(418), U(704));
+            dashboard.Margin = new Padding(inset, 0, 0, U(6));
+            dashboard.Size = new Size(width, h);
+            _overviewOrbit.Visible = stackedOrbit > 0 || !narrow;
+            _overviewOrbit.SetBounds(0, narrow ? h - stackedOrbit : 0, left, narrow ? stackedOrbit : h);
+            int x = narrow ? gutter : left + gutter;
+            int innerHeight = Math.Min(h - stackedOrbit, U(484));
+            int y = (h - stackedOrbit - innerHeight) / 2;
+            summary.SetBounds(x, y, Math.Max(1, width - x - gutter), innerHeight);
+            int w = summary.Width;
+            scenario.SetBounds(0, 0, w, U(27));
+            remaining.SetBounds(0, scenario.Bottom + U(4), w, Math.Max(U(34), remaining.Font.Height + 4));
+            power.SetBounds(0, remaining.Bottom, w, U(28));
+            int bottom = summary.Height - U(4);
+            _detailsButton.SetBounds(0, bottom - U(45), U(120), U(44));
+            action.SetBounds(0, _detailsButton.Top - U(38), w, U(26));
+            impact.SetBounds(0, action.Top - U(28), w, U(28));
+            _overviewGraph.SetBounds(0, power.Bottom + U(12), w, Math.Max(U(70), impact.Top - power.Bottom - U(27)));
+        }
+        page.ClientSizeChanged += (_, _) => Arrange();
+        page.VisibleChanged += (_, _) => Arrange();
+        var container = new Panel { Dock = DockStyle.Fill, BackColor = Style.Bg };
+        var sources = Page(columns: !_quick);
+        var back = Symbol(OrbitGlyph.Back, "返回概览", ToggleDetails);
+        var top = new Panel { Dock = DockStyle.Top, Height = 52, BackColor = Style.Bg };
+        back.Location = new Point(14, 4);
+        top.Controls.Add(back);
+        var details = new Panel { Dock = DockStyle.Fill, Visible = false, BackColor = Style.Bg };
+        details.Controls.Add(sources);
+        details.Controls.Add(top);
+        _sourceDetails = details;
+        _overviewPage = page;
+        _sourcesBack = back;
+        _sourcesPage = sources;
+        container.Controls.Add(page);
+        container.Controls.Add(details);
 
-        var frames = Card("帧时间与短时性能");
-        AddLive(frames, "FrameStatus", "帧采集状态");
-        AddLive(frames, "FrameDecision", "帧控制建议");
-        AddLive(frames, "Boost", "限时释放");
-        AddLive(frames, "Wake", "最近唤醒来源");
-        page.Controls.Add(frames);
-        return page;
+        void Group(string title, params (string Key, string Title)[] rows)
+        {
+            var card = Card(title);
+            foreach (var row in rows) AddLive(card, row.Key, row.Title);
+            sources.Controls.Add(card);
+        }
+        Group("电池", ("Battery", "供电与开合盖"), ("WholePower", "整机放电"),
+            ("Forecast", "续航估计"), ("BatteryEnergy", "电池容量"), ("BatterySource", "电池采样"));
+        Group("处理器", ("CpuPower", "16 核合计"), ("PackagePower", "APU FAST PPT"),
+            ("SocPower", "独立 SoC"), ("Temperature", "温度与风扇"), ("SensorSource", "固件采样"));
+        Group("图形与显示帧", ("GpuPower", "独立核显"), ("GpuLoad", "图形引擎"),
+            ("FrameStatus", "帧采集"), ("FrameDecision", "帧反馈"));
+        Group("功率调节", ("Owner", "控制权"), ("Mode", "控制模式"),
+            ("Profile", "已请求配置"), ("PptMatch", "限制值校验"));
+        Group("场景", ("Scenario", "当前场景"), ("Tier", "负载档位"),
+            ("Decision", "调度原因"), ("Boost", "限时释放"));
+        Group("采样状态", ("Connection", "连接状态"), ("Updated", "状态时间"),
+            ("Input", "交互"), ("Wake", "轮询触发"));
+        return container;
+    }
+
+    private void ToggleDetails()
+    {
+        if (_sourceDetails == null || _overviewPage == null || _sourcesPage == null) return;
+        bool expand = !_sourceDetails.Visible;
+        _overviewPage.Visible = !expand;
+        _sourceDetails.Visible = expand;
+        RefreshLiveState();
+        if (expand)
+        {
+            _overviewOrbit?.ResetInteraction();
+            _sourcesBack?.Focus();
+            _sourcesPage.AutoScrollPosition = Point.Empty;
+        }
+        else _detailsButton?.Focus();
+    }
+
+    private OrbitButton Symbol(OrbitGlyph glyph, string title, Action handler)
+    {
+        var button = new OrbitButton(glyph, title) { Size = new Size(44, 44) };
+        _quickTips.SetToolTip(button, title);
+        button.Click += (_, _) => handler();
+        return button;
+    }
+
+    private OrbitButton Save(string title, Action handler)
+    {
+        var button = Symbol(OrbitGlyph.Check, title, handler);
+        _syncActions.Add((button, writable => button.Enabled = writable));
+        return button;
     }
 
     private Control BuildControls()
     {
-        var page = Page();
+        var page = Page(columns: !_quick);
         page.Controls.Add(ModeCard());
-
-        var endurance = Card("续航与充电");
-        AddLive(endurance, "ChargeStatus", "当前充电上限");
-        endurance.Controls.Add(Row("目标使用时长", _minutes, Style.Label("分钟", 9, false, Style.Dim),
-            Style.Button("保存目标", () => Style.Send(new { TargetMinutes = (int)_minutes.Value }))));
-        endurance.Controls.Add(Row("电池充电上限", _charge,
-            Style.Button("保存上限", () => Style.Send(new { ChargeLimit = ChargeLimitValue() }))));
-        endurance.Controls.Add(Style.Label("充电策略由守护进程按当前供电场景执行。", 9, false, Style.Dim));
+        var endurance = Card("电池");
+        AddLive(endurance, "ChargeStatus", "充电策略");
+        endurance.Controls.Add(Row("目标分钟", _minutes, Save("保存目标时长，0 为自动", () => Style.Send(new { TargetMinutes = (int)_minutes.Value }))));
+        endurance.Controls.Add(Row("充电上限", _charge, Save("保存充电上限", () => Style.Send(new { ChargeLimit = ChargeLimitValue() }))));
         page.Controls.Add(endurance);
-
-        var display = Card("刷新率与帧时间");
-        display.Controls.Add(Row("屏幕刷新率", _refresh,
-            Style.Button("保存刷新率", () => Style.Send(new { RefreshHz = RefreshRateValue() }))));
-        display.Controls.Add(Row("目标帧率", _fps, Style.Label("FPS", 9, false, Style.Dim),
-            Style.Button("保存帧率", () => Style.Send(new { TargetFps = (int)_fps.Value }))));
-        display.Controls.Add(SettingToggle("自适应帧率", "Options.AdaptiveFrames", "AdaptiveFrames"));
-        display.Controls.Add(SettingToggle("后台节能", "Options.EcoBackground", "EcoBackground"));
-        display.Controls.Add(SettingToggle("个性化学习", "Options.Learn", "Learn"));
-        AddLive(display, "FrameStatus", "当前帧源");
+        var display = Card("显示");
+        display.Controls.Add(Row("刷新率", _refresh, Save("保存刷新率", () => Style.Send(new { RefreshHz = RefreshRateValue() }))));
+        AddLive(display, "RefreshStatus", "实际刷新");
+        display.Controls.Add(Row("目标帧率", _fps, Save("保存目标帧率", () => Style.Send(new { TargetFps = (int)_fps.Value }))));
         page.Controls.Add(display);
-
-        var boost = Card("限时性能释放");
-        AddLive(boost, "Boost", "释放状态");
-        boost.Controls.Add(BoostRow());
-        page.Controls.Add(boost);
+        if (!_quick)
+        {
+            display.Controls.Add(Row("游戏帧时间",
+                Option(OrbitGlyph.Power, "关闭游戏帧采集", () => !GetBool("Options.AdaptiveFrames", false) && !GetBool("Options.ObserveFrames", false),
+                    () => SetFrames(false, false), () => true),
+                Option(OrbitGlyph.Eye, "仅观察，不调档", () => GetBool("Options.ObserveFrames", false), () => SetFrames(true, false)),
+                Option(OrbitGlyph.Auto, "按显示帧时间调档", () => GetBool("Options.AdaptiveFrames", false), () => SetFrames(false, true), () => true)));
+            AddLive(display, "FrameStatus", "显示帧");
+            AddLive(display, "FrameTail", "帧间隔");
+            var boost = Card("限时释放");
+            AddLive(boost, "Boost", "结束时间");
+            boost.Controls.Add(BoostRow());
+            page.Controls.Add(boost);
+        }
         return page;
-    }
-
-    private Control BuildQuickControls()
-    {
-        var page = new FlowLayoutPanel
-        {
-            Dock = DockStyle.Fill, AutoScroll = true, FlowDirection = FlowDirection.TopDown,
-            WrapContents = false, Padding = new Padding(12, 8, 12, 12), BackColor = Color.Black,
-            AccessibleName = "ROGX Pilot 快捷控制"
-        };
-        Eclipse.DarkScroll(page);
-        var hero = new Panel { Width = 360, Height = 372, BackColor = Color.Black, Margin = new Padding(0, 0, 0, 8) };
-        var disc = new OrbitDiscView
-        {
-            Size = new Size(190, 190), AccessibleName = "电量与功耗圆盘",
-            AccessibleDescription = "显示电量、预计续航和整机放电。按 Enter 查看详情",
-            AccessibleRole = AccessibleRole.Graphic, AccessibleDefaultActionDescription = "查看详情"
-        };
-        _orbitDisc = disc;
-        disc.Location = new Point((hero.Width - disc.Width) / 2, 64);
-        disc.SetReadings(() => ReadingNumber("Battery"), () => ReadingNumber("WholePower"));
-        hero.Controls.Add(disc);
-        var hint = Style.Label("", 9, false, Style.Dim);
-        hint.AutoSize = false;
-        hint.TextAlign = ContentAlignment.MiddleCenter;
-        hint.Visible = false;
-        hint.SetBounds(12, 252, hero.Width - 24, 30);
-        void ShowHint(string text)
-        {
-            hint.Text = text;
-            hint.Visible = true;
-        }
-        void HideHintWhenPointerLeavesHero()
-        {
-            bool pointerInside = hero.ClientRectangle.Contains(hero.PointToClient(Cursor.Position));
-            if (!pointerInside && !hero.ContainsFocus)
-            {
-                hint.Text = "";
-                hint.Visible = false;
-            }
-        }
-        hero.MouseLeave += (_, _) => HideHintWhenPointerLeavesHero();
-        void ShowDiscDetails()
-        {
-            PilotState.RefreshSync();
-            string battery = PilotState.Get("BatteryPercent") is { } percent && percent != "—" ? $"{percent}%" : "电量未知";
-            string minutes = PilotState.Get("MinutesLeft") is { } remaining && remaining != "—" ? $"{remaining} 分钟" : "续航未知";
-            string power = PilotState.Get("PowerSource") switch
-            {
-                "BAT" => $"{PilotState.Get("Energy.Watts")} W",
-                "PD" or "AC" => "外接供电",
-                _ => "功率未知"
-            };
-            ShowHint($"{battery} · {minutes} · {power}");
-        }
-        disc.Click += (_, _) => ShowDiscDetails();
-        disc.Enter += (_, _) => ShowDiscDetails();
-        disc.MouseEnter += (_, _) => ShowDiscDetails();
-        disc.MouseLeave += (_, _) => HideHintWhenPointerLeavesHero();
-        disc.Leave += (_, _) => HideHintWhenPointerLeavesHero();
-        hero.Controls.Add(hint);
-
-        int selected = Math.Clamp(GetInt("Options.Bias", 0) + 1, 0, 2);
-        var modes = new FlowLayoutPanel
-        {
-            AutoSize = false, WrapContents = false, FlowDirection = FlowDirection.LeftToRight,
-            BackColor = Color.Black, Size = new Size(240, 64), Location = new Point((hero.Width - 240) / 2, 294),
-            AccessibleName = "性能与续航偏好"
-        };
-        OrbitGlyph[] glyphs = { OrbitGlyph.Leaf, OrbitGlyph.Waves, OrbitGlyph.Bolt };
-        string[] names = { "续航", "均衡", "性能" };
-        int[] biases = { -2, 0, 2 };
-        var modeButtons = new List<OrbitSymbolButton>();
-        for (int i = 0; i < glyphs.Length; i++)
-        {
-            int index = i;
-            var button = new OrbitSymbolButton(glyphs[i], names[i])
-            {
-                Size = new Size(64, 58), Margin = new Padding(8, 2, 8, 2),
-                AccessibleName = names[i] + "偏好", AccessibleRole = AccessibleRole.PushButton,
-                AccessibleDefaultActionDescription = "选择偏好"
-            };
-            button.Selected = i == selected;
-            button.AccessibleDescription = button.Selected ? "当前选中偏好" : "未选中";
-            _quickTips.SetToolTip(button, names[i] + "偏好");
-            button.Click += (_, _) =>
-            {
-                foreach (var item in modeButtons) { item.Selected = item == button; item.Invalidate(); }
-                foreach (var item in modeButtons) item.AccessibleDescription = item == button ? "当前选中偏好" : "未选中";
-                Style.Send(new { Bias = biases[index] });
-                ShowHint(names[index] + "偏好");
-            };
-            button.Enter += (_, _) => ShowHint(names[index] + "偏好");
-            button.MouseEnter += (_, _) => ShowHint(names[index] + "偏好");
-            button.MouseLeave += (_, _) => HideHintWhenPointerLeavesHero();
-            button.Leave += (_, _) => HideHintWhenPointerLeavesHero();
-            modeButtons.Add(button);
-            modes.Controls.Add(button);
-        }
-        hero.Controls.Add(modes);
-
-        var actions = new FlowLayoutPanel
-        {
-            AutoSize = false, WrapContents = false, FlowDirection = FlowDirection.LeftToRight,
-            BackColor = Color.Black, Size = new Size(212, 56), Location = new Point((hero.Width - 212) / 2, 8)
-        };
-        var timerToggle = new OrbitSymbolButton(OrbitGlyph.Timer, "限时性能释放")
-        {
-            Size = new Size(52, 52), Margin = new Padding(8, 0, 8, 0),
-            AccessibleName = "限时性能释放", AccessibleRole = AccessibleRole.PushButton,
-            AccessibleDescription = "已收起", AccessibleDefaultActionDescription = "展开或收起限时释放"
-        };
-        var settingsToggle = new OrbitSymbolButton(OrbitGlyph.Sliders, "展开设置")
-        {
-            Size = new Size(52, 52), Margin = new Padding(8, 0, 8, 0),
-            AccessibleName = "续航与显示设置", AccessibleRole = AccessibleRole.PushButton,
-            AccessibleDescription = "展开设置", AccessibleDefaultActionDescription = "展开或收起设置"
-        };
-        var overviewButton = new OrbitSymbolButton(OrbitGlyph.Grid, "设备概览")
-        {
-            Size = new Size(52, 52), Margin = new Padding(8, 0, 8, 0),
-            AccessibleName = "设备概览", AccessibleRole = AccessibleRole.PushButton,
-            AccessibleDefaultActionDescription = "打开设备概览"
-        };
-        _quickTips.SetToolTip(disc, "查看电量、预计续航和整机放电功率");
-        _quickTips.SetToolTip(timerToggle, "限时性能释放");
-        _quickTips.SetToolTip(settingsToggle, "续航、显示和运行设置");
-        _quickTips.SetToolTip(overviewButton, "设备概览");
-        timerToggle.Enter += (_, _) => ShowHint("限时性能释放");
-        timerToggle.MouseEnter += (_, _) => ShowHint("限时性能释放");
-        timerToggle.MouseLeave += (_, _) => HideHintWhenPointerLeavesHero();
-        settingsToggle.Enter += (_, _) => ShowHint("续航与显示设置");
-        settingsToggle.MouseEnter += (_, _) => ShowHint("续航与显示设置");
-        settingsToggle.MouseLeave += (_, _) => HideHintWhenPointerLeavesHero();
-        overviewButton.Enter += (_, _) => ShowHint("设备概览");
-        overviewButton.MouseEnter += (_, _) => ShowHint("设备概览");
-        overviewButton.MouseLeave += (_, _) => HideHintWhenPointerLeavesHero();
-        actions.Controls.AddRange(new Control[] { timerToggle, settingsToggle, overviewButton });
-        hero.Controls.Add(actions);
-
-        var timed = Card("限时性能释放");
-        AddLive(timed, "Boost", "当前状态");
-        timed.Controls.Add(BoostRow());
-        timed.Visible = false;
-        timerToggle.Click += (_, _) =>
-        {
-            timed.Visible = !timed.Visible;
-            timerToggle.Selected = timed.Visible;
-            timerToggle.AccessibleDescription = timed.Visible ? "已展开" : "已收起";
-            timerToggle.Invalidate();
-        };
-
-        var preferences = Card("续航与显示");
-        preferences.Controls.Add(ModeCard());
-        preferences.Controls.Add(Row("目标时长", _minutes, Style.Label("分钟", 9, false, Style.Dim),
-            Style.Button("保存", () => Style.Send(new { TargetMinutes = (int)_minutes.Value }))));
-        preferences.Controls.Add(Row("充电上限", _charge,
-            Style.Button("保存", () => Style.Send(new { ChargeLimit = ChargeLimitValue() }))));
-        preferences.Controls.Add(Row("刷新率", _refresh, Style.Button("保存", () => Style.Send(new { RefreshHz = RefreshRateValue() }))));
-        preferences.Controls.Add(Row("目标帧率", _fps, Style.Label("FPS", 9, false, Style.Dim),
-            Style.Button("保存", () => Style.Send(new { TargetFps = (int)_fps.Value }))));
-        preferences.Visible = false;
-        settingsToggle.Click += (_, _) =>
-        {
-            preferences.Visible = !preferences.Visible;
-            settingsToggle.Selected = preferences.Visible;
-            settingsToggle.AccessibleName = preferences.Visible ? "收起设置" : "展开设置";
-            settingsToggle.AccessibleDescription = preferences.Visible ? "已展开" : "已收起";
-            settingsToggle.Invalidate();
-            if (preferences.Visible) _tier.Focus();
-        };
-        overviewButton.Click += (_, _) => SelectPage(1);
-
-        var system = Card("当前设备状态");
-        AddLive(system, "Decision", "决策");
-        AddLive(system, "Battery", "电池");
-        AddLive(system, "WholePower", "整机放电");
-        AddLive(system, "CpuPower", "CPU 核心功率");
-        AddLive(system, "PackagePower", "APU 整包 FAST PPT");
-        AddLive(system, "Temperature", "温度与风扇");
-        preferences.Controls.Add(system);
-        page.Controls.Add(hero);
-        page.Controls.Add(timed);
-        page.Controls.Add(preferences);
-        void FitHero()
-        {
-            if (page.ClientSize.Width <= 0) return;
-            int available = page.ClientSize.Width - page.Padding.Horizontal - SystemInformation.VerticalScrollBarWidth;
-            hero.Width = Math.Max(360, available);
-            disc.Left = (hero.Width - disc.Width) / 2;
-            hint.SetBounds(12, 252, hero.Width - 24, 30);
-            modes.Left = (hero.Width - modes.Width) / 2;
-            actions.Left = (hero.Width - actions.Width) / 2;
-        }
-        page.ClientSizeChanged += (_, _) => FitHero();
-        page.VisibleChanged += (_, _) => { if (page.Visible) FitHero(); };
-        return page;
-    }
-
-    private float? ReadingNumber(string key)
-    {
-        if (!_live.TryGetValue(key, out Label? label)) return null;
-        var match = System.Text.RegularExpressions.Regex.Match(label.Text, @"[-+]?(?:[0-9]+(?:[.,][0-9]*)?|[.,][0-9]+)");
-        return match.Success && float.TryParse(match.Value.Replace(',', '.'), System.Globalization.NumberStyles.Float,
-            System.Globalization.CultureInfo.InvariantCulture, out float value) ? value : null;
     }
 
     private Control BuildScenes()
     {
-        var page = Page();
-        var active = Card("场景偏置");
-        AddLive(active, "Scenario", "实际活动场景");
-        active.Controls.Add(Row("编辑场景", _scene));
-        active.Controls.Add(_sceneCaption);
-        active.Controls.Add(Row("场景偏置", _sceneBias,
-            Style.Label("−2 续航 · 0 均衡 · +2 性能", 9, false, Style.Dim),
-            Style.Button("保存此场景偏置", SaveSceneBias)));
-        active.Controls.Add(Style.Label("开盖离电时使用场景偏置。接电和合盖由固定策略控制。", 9, false, Style.Dim));
-        page.Controls.Add(active);
-
-        foreach (string homeAway in new[] { "Home", "Away" })
+        var page = Page(columns: true);
+        var active = Card("场景");
+        AddLive(active, "Scenario", "正在使用");
+        foreach (string location in new[] { "Home", "Away" })
         {
-            var group = Card(homeAway == "Home" ? "在家 · 六种供电与开合场景" : "离家 · 六种供电与开合场景");
-            var grid = new TableLayoutPanel { Dock = DockStyle.Top, AutoSize = true, ColumnCount = 3, RowCount = 2, Padding = new Padding(2) };
-            for (int i = 0; i < 3; i++) grid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 33.333F));
-            for (int row = 0; row < 2; row++) grid.RowStyles.Add(new RowStyle(SizeType.AutoSize));
-            foreach (string source in new[] { "AC", "PD", "BAT" })
             foreach (string lid in new[] { "Open", "Closed" })
             {
-                string key = $"{homeAway}_{source}_{lid}";
-                var cell = new Panel { Dock = DockStyle.Fill, Height = 58, Margin = new Padding(4), BackColor = Style.Card };
-                var button = Style.Button($"{SourceLabel(source)} · {LidLabel(lid)}", () => SelectScene(key));
-                _sceneButtons.Add(key, button);
-                button.Dock = DockStyle.Fill;
-                cell.Controls.Add(button);
-                int column = Array.IndexOf(new[] { "AC", "PD", "BAT" }, source);
-                grid.Controls.Add(cell, column, lid == "Open" ? 0 : 1);
+                var choices = new List<Control>();
+                foreach (var (source, glyph) in new[] { ("AC", OrbitGlyph.Power), ("PD", OrbitGlyph.Usb), ("BAT", OrbitGlyph.Battery) })
+                {
+                    string key = $"{location}_{source}_{lid}";
+                    var button = Symbol(glyph, SceneTitle(key), () => SelectScene(key));
+                    _sceneButtons.Add(key, button);
+                    choices.Add(button);
+                }
+                active.Controls.Add(Row((location == "Home" ? "在家" : "外出") + " · " + LidLabel(lid), choices.ToArray()));
             }
-            group.Controls.Add(grid);
-            page.Controls.Add(group);
         }
+        page.Controls.Add(active);
+        var detail = Card("调整场景");
+        detail.Controls.Add(_sceneCaption);
+        var save = Save("保存此场景偏好", SaveSceneBias);
+        _undoScene = Symbol(OrbitGlyph.Reset, "撤销上次调整", UndoScene);
+        detail.Controls.Add(Row("偏好", _sceneBias, save, _undoScene));
+        detail.Controls.Add(Style.Label("−2 续航　 0 均衡　 +2 性能", 9, false, Style.Dim));
+        AddLive(detail, "SceneScope", "生效条件");
+        var preview = Card("所选场景");
+        AddLive(preview, "SceneMode", "调节范围");
+        AddLive(preview, "ScenePower", "功率目标");
+        AddLive(preview, "SceneEpp", "能效倾向");
+        var current = Card("当前设备");
+        AddLive(current, "Owner", "控制权");
+        AddLive(current, "SceneActual", "当前请求");
+        AddLive(current, "PptMatch", "设备回读");
+        page.Controls.Add(detail);
+        page.Controls.Add(preview);
+        page.Controls.Add(current);
         return page;
+    }
+
+    private OrbitButton Option(OrbitGlyph glyph, string hint, Func<bool> selected, Action send, Func<bool>? enabled = null)
+    {
+        var symbol = Symbol(glyph, hint, send);
+        _syncActions.Add((symbol, writable =>
+        {
+            symbol.Selected = Readings.Connected && selected();
+            symbol.Enabled = writable && (enabled?.Invoke() ?? !PilotClient.Legacy);
+        }));
+        return symbol;
+    }
+
+    private static void SetFrames(bool observe, bool feedback)
+    {
+        if (PilotClient.Legacy) Style.Send(new { AdaptiveFrames = feedback });
+        else Style.Send(new { ObserveFrames = observe, AdaptiveFrames = feedback });
+    }
+
+    private void DismissClear(bool focus)
+    {
+        if (_clearConfirm == null) return;
+        _clearConfirm.Visible = false;
+        if (focus) _clearAsk?.Focus();
+        _clearConfirm = null;
+        _clearAsk = null;
+        _clearingApp = null;
+    }
+
+    private void AddClear(FlowLayoutPanel card, bool application)
+    {
+        var confirm = new FlowLayoutPanel { AutoSize = true, WrapContents = true, Visible = false };
+        string title = application ? "删除此应用的学习记录" : "清除放电历史";
+        OrbitButton? ask = null;
+        ask = Symbol(OrbitGlyph.Trash, title, () =>
+        {
+            DismissClear(false);
+            _clearAsk = ask;
+            _clearConfirm = confirm;
+            _clearingApp = application ? PilotState.Get("AppId", "") : null;
+            confirm.Visible = true;
+            confirm.Controls[1].Focus();
+        });
+        var warning = Style.Label(application ? "删除此应用的任务和帧样本，并取消计量？" : "清除本轮放电历史？", 9, false, Style.Amber);
+        confirm.Controls.Add(warning);
+        confirm.SetFlowBreak(warning, true);
+        confirm.Controls.Add(Style.Button("取消", () => DismissClear(true)));
+        confirm.Controls.Add(Style.Button("确认清除", () =>
+        {
+            string? appId = _clearingApp;
+            DismissClear(true);
+            if (!application) Style.Send(new { ClearChart = true });
+            else if (appId != null && appId == PilotState.Get("AppId")) Style.Send(new { ForgetApp = appId });
+            else PilotState.Notify("当前应用已切换，请重新选择", true);
+        }));
+        if (application)
+        {
+            bool HasApp() => IsAppId(PilotState.Get("AppId", ""));
+            var pause = Option(OrbitGlyph.Pause, "暂停或恢复此应用的学习", () => Readings.AppPaused,
+                () => Style.Send(new { LearningApp = PilotState.Get("AppId"), PauseLearning = !Readings.AppPaused }),
+                () => HasApp() && Node("Options.PausedApps") is JsonArray);
+            card.Controls.Add(Row("此应用记录", pause, ask));
+        }
+        else card.Controls.Add(Row("历史记录", ask));
+        card.Controls.Add(confirm);
+        _syncActions.Add((ask, writable =>
+        {
+            ask.Enabled = writable && !PilotClient.Legacy && (application
+                ? IsAppId(PilotState.Get("AppId", "")) && Node("Diagnostics.Learning") is JsonObject
+                : Node("History") is JsonArray { Count: > 0 });
+            if (_clearConfirm == confirm && (!ask.Enabled || application && _clearingApp != PilotState.Get("AppId")))
+            {
+                bool focus = confirm.ContainsFocus;
+                DismissClear(focus && ask.Enabled);
+                if (focus && !ask.Enabled) _pages[_selectedPage].Focus();
+            }
+        }));
     }
 
     private Control BuildApplications()
     {
-        var page = Page();
-        var current = Card("前台应用");
-        AddLive(current, "App", "应用身份");
+        var page = Page(columns: true);
+        var current = Card("当前应用");
+        AddLive(current, "App", "当前分类");
         AddLive(current, "Activity", "活动状态");
-        current.Controls.Add(Style.Label("应用 ID 是本地哈希值。分类反馈仅针对当前前台应用。", 9, false, Style.Dim));
-        var feedback = new FlowLayoutPanel { AutoSize = true, WrapContents = true, BackColor = Style.Card };
-        foreach (var item in new[] { ("自动判断", "auto"), ("游戏", "game"), ("视频", "video"), ("浏览器", "browser"), ("开发", "development"), ("远程", "remote"), ("办公", "office"), ("其他", "other") })
-        {
-            var option = Style.Button(item.Item1, () => SendFeedback(item.Item2));
-            option.MinimumSize = new Size(96, 36);
-            feedback.Controls.Add(option);
-            if (feedback.Controls.Count == 4) feedback.SetFlowBreak(option, true);
-        }
-        current.Controls.Add(Row("分类反馈", feedback));
+        bool HasApp() => IsAppId(PilotState.Get("AppId", ""));
+        current.Controls.Add(Row("纠正分类", _category, Option(OrbitGlyph.Check, "保存分类", () => false,
+            () => SendFeedback(Categories[_category.SelectedIndex]), HasApp)));
+        AddLive(current, "Evidence", "本机样本");
+        AddClear(current, true);
         page.Controls.Add(current);
 
-        var placement = Card("跨 CCD 软调度授权");
-        AddLive(placement, "Placement", "授权状态");
-        placement.Controls.Add(Row("本地 AppId", _appId));
-        placement.Controls.Add(Row("应用授权",
-            Style.Button("允许软调度", () => SendPlacement(true)),
-            Style.Button("撤销授权", () => SendPlacement(false))));
-        placement.Controls.Add(SettingToggle("软调度总开关", "Options.SoftPlacement", "SoftPlacement"));
-        placement.Controls.Add(Style.Label("授权仅适用于当前填写的 32 位本地 AppId；全局开关关闭时授权不生效。", 9, false, Style.Dim));
+        var placement = Card("调度");
+        placement.Controls.Add(SettingToggle("跨 CCD 软调度", "SoftPlacement"));
+        AddLive(placement, "Placement", "应用授权");
+        placement.Controls.Add(Row("当前应用", Option(OrbitGlyph.Check, "允许为当前应用选择核心", () => false,
+            () => SendPlacement(true), HasApp), Option(OrbitGlyph.Cancel, "撤销核心调度授权", () => false,
+            () => SendPlacement(false), HasApp)));
+        placement.Controls.Add(SettingToggle("后台节能", "EcoBackground"));
+        AddLive(placement, "Background", "关键任务");
         page.Controls.Add(placement);
 
-        var safety = Card("后台保护");
-        AddLive(safety, "Background", "关键后台任务");
-        AddLive(safety, "Foreground", "前台分类与全屏");
-        safety.Controls.Add(Style.Label("SSH、网络、开发与远程服务状态由守护进程判断和保护。", 9, false, Style.Dim));
-        page.Controls.Add(safety);
+        var learning = Card("本机学习");
+        learning.Controls.Add(SettingToggle("启用学习", "Learn"));
+        OrbitButton Learn(OrbitGlyph glyph, string title, string value) => Option(glyph, title,
+            () => PilotState.Get("Options.LearnMode") == value, () => Style.Send(new { LearnMode = value }),
+            () => GetBool("Options.Learn", false) && Node("Options.LearnMode") != null);
+        learning.Controls.Add(Row("学习方式", Learn(OrbitGlyph.Eye, "仅观察建议", "observe"),
+            Learn(OrbitGlyph.Auto, "学习并用于调度", "adaptive"), Learn(OrbitGlyph.Pin, "冻结已有样本", "frozen")));
+        AddLive(learning, "LearningMode", "当前方式");
+        AddLive(learning, "Comparison", "同组对照");
+        AddLive(learning, "Suggestion", "档位建议");
+        page.Controls.Add(learning);
+
+        var tasks = Card("任务计量");
+        var group = new ChoiceButton { Width = 128 };
+        group.Items.AddRange(new object[] { "第一组", "第二组", "第三组" });
+        int appliedGroup = -1;
+        bool updatingGroup = false;
+        bool Measuring() => GetBool("Diagnostics.Learning.Measuring", false);
+        bool SameGroup() => group.SelectedIndex + 1 == GetInt("Options.TaskSeries", 0);
+        var save = Option(OrbitGlyph.Check, "切换工作量分组", () => false,
+            () => Style.Send(new { TaskSeries = group.SelectedIndex + 1 }),
+            () => !Measuring() && Node("Options.TaskSeries") != null && !SameGroup());
+        tasks.Controls.Add(Row("同一工作量", group, save));
+        _syncActions.Add((group, writable =>
+        {
+            int series = GetInt("Options.TaskSeries", 0);
+            if (appliedGroup != series || Measuring())
+            {
+                appliedGroup = series;
+                updatingGroup = true;
+                group.SelectedIndex = Math.Clamp(series - 1, 0, 2);
+                updatingGroup = false;
+                save.Enabled = false;
+            }
+            group.Enabled = writable && series is >= 1 and <= 3 && !Measuring();
+        }));
+        tasks.Controls.Add(Row("计量操作",
+            Option(OrbitGlyph.Play, "开始计量", Measuring, () => Style.Send(new { Task = "start" }),
+                () => !Measuring() && GetBool("Diagnostics.Learning.Eligible", false) && SameGroup()),
+            Option(OrbitGlyph.Check, "完成一次任务", () => false, () => Style.Send(new { Task = "complete" }), Measuring),
+            Option(OrbitGlyph.Cancel, "放弃这次样本", () => false, () => Style.Send(new { Task = "cancel" }), Measuring)));
+        group.SelectedIndexChanged += (_, _) => { if (!updatingGroup) StateChanged(); };
+        AddLive(tasks, "TaskStatus", "最近计量");
+        AddLive(tasks, "TaskHint", "计量条件");
+        page.Controls.Add(tasks);
         return page;
     }
-
     private Control BuildDiagnostics()
     {
         var page = Page();
         var history = Card("整机放电历史");
         AddLive(history, "HistorySummary", "样本概况");
+        _historyGraph.MinimumSize = new Size(0, 176);
         history.Controls.Add(_historyGraph);
+        AddClear(history, false);
         page.Controls.Add(history);
 
         var cores = Card("逐核 CO 与休眠驻留率");
         AddLive(cores, "CoStatus", "CO 应用状态");
-        var gridHost = new Panel { Height = 330, MinimumSize = new Size(0, 330) };
+        var gridHost = new Panel { Height = 560, MinimumSize = new Size(0, 560) };
         _coreGrid.Dock = DockStyle.Fill;
         gridHost.Controls.Add(_coreGrid);
         cores.Controls.Add(gridHost);
@@ -656,69 +855,145 @@ internal sealed class CenterForm : Form
         AddLive(historyDetails, "Endurance", "续航模型");
         page.Controls.Add(historyDetails);
 
-        var rollback = Card("逐核 CO 安全操作");
-        rollback.Controls.Add(Style.Label("此操作会向守护进程发送逐核配置重置请求。", 9, false, Style.Dim));
-        rollback.Controls.Add(Style.Button("确认后重置逐核 CO", () =>
+        var version = Card("版本与本机诊断");
+        AddLive(version, "ClientVersion", "客户端");
+        AddLive(version, "ServiceVersion", "服务与协议");
+        AddLive(version, "ProbeVersion", "活动探针");
+        AddLive(version, "HardwareVersion", "硬件接口");
+        AddLive(version, "Health", "最近状态");
+        var export = new FlowLayoutPanel { AutoSize = true, WrapContents = true, Visible = false };
+        var preview = Style.Button("导出诊断", () => { export.Visible = true; export.Controls[1].Focus(); });
+        var scope = Style.Label("保存版本、采样时间、硬件读数、保护状态和最近 60 个趋势点。仅存本机，保留最近 5 份。\n本地应用数据 / RogxPowerDaemon / Reports", 9, false, Style.Dim);
+        export.Controls.Add(scope);
+        export.SetFlowBreak(scope, true);
+        export.Controls.Add(Style.Button("取消", () => { export.Visible = false; preview.Focus(); }));
+        export.Controls.Add(Style.Button("保存到本机", () => { export.Visible = false; preview.Focus(); LocalReport.Save(); }));
+        _exportConfirm = export;
+        _exportAsk = preview;
+        version.Controls.Add(preview);
+        version.Controls.Add(export);
+        page.Controls.Add(version);
+
+        var rollback = Card("逐核 CO 保护");
+        var confirm = _rollbackConfirm = new FlowLayoutPanel { AutoSize = true, WrapContents = true, Visible = false };
+        var ask = _rollbackAsk = Style.Button("回退逐核设置", () => { confirm.Visible = true; confirm.Controls[1].Focus(); });
+        var warning = Style.Label("确认后将停用逐核 CO，并交由服务执行安全回退。", 9, false, Style.Amber);
+        confirm.Controls.Add(warning);
+        confirm.SetFlowBreak(warning, true);
+        confirm.Controls.Add(Style.Button("取消", () => { confirm.Visible = false; ask.Focus(); }));
+        confirm.Controls.Add(Style.Button("确认停用", () =>
         {
-            if (MessageBox.Show("发送 ResetPerCore 请求并禁用逐核功能？", "确认逐核回退", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) == DialogResult.Yes)
-                Style.Send(new { ResetPerCore = true });
+            confirm.Visible = false;
+            ask.Focus();
+            Style.Send(new { ResetPerCore = true });
         }));
+        rollback.Controls.Add(ask);
+        rollback.Controls.Add(confirm);
         page.Controls.Add(rollback);
         return page;
     }
 
+    // One native label per reading. Keep the caption as its accessible name and the
+    // value as its text, so wrapped readings do not need another pair of child windows.
+    private sealed class ReadingLabel : Label
+    {
+        internal ReadingLabel(string title)
+        {
+            AutoSize = true;
+            AccessibleName = title;
+            AccessibleRole = AccessibleRole.StaticText;
+            Text = "等待状态";
+            ForeColor = Style.Fg;
+            UseMnemonic = false;
+            DoubleBuffered = true;
+        }
+
+        internal void Arrange(int width, int column)
+        {
+            int U(int value) => UiScale.Units(this, value);
+            int titleWidth = TextRenderer.MeasureText(AccessibleName, Font, Size.Empty,
+                TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width;
+            int left = Math.Max(column, titleWidth) + U(11);
+            bool stack = width - left < U(95);
+            int top = U(9) + (stack ? Font.Height + U(4) : 0);
+            Padding = new Padding(stack ? U(2) : left, top, U(3), U(7));
+            MaximumSize = new Size(width, 0);
+            MinimumSize = new Size(Math.Min(width, titleWidth + U(5)), 0);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            base.OnPaint(e);
+            var start = new Point(UiScale.Units(this, 2), UiScale.Units(this, 9));
+            TextRenderer.DrawText(e.Graphics, AccessibleName, Font, start, Style.Dim,
+                TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+        }
+    }
+
     private void AddLive(Panel card, string key, string title)
     {
-        var value = Style.Label("等待状态", 10, false, Style.Fg);
-        value.AccessibleName = title;
-        value.AccessibleRole = AccessibleRole.StaticText;
-        _readings.Add((key, value));
-        card.Controls.Add(Row(title, value));
+        var label = new ReadingLabel(title);
+        _readings.Add((key, label));
+        card.Controls.Add(label);
     }
 
     private FlowLayoutPanel ModeCard()
     {
-        var mode = Card("离电开盖偏好");
-        AddLive(mode, "ControlMode", "当前设置");
-        mode.Controls.Add(Row("控制方式", Style.Button("恢复自动", () => Style.Send(new { Enabled = true, Mode = "auto" })),
-            Style.Button("暂停控制", () => Style.Send(new { Enabled = false }))));
-        mode.Controls.Add(Row("手动档位", _tier, TierButton()));
-        mode.Controls.Add(BiasRow(!_quick));
-        return mode;
-    }
-
-    private FlowLayoutPanel BiasRow(bool detailed)
-    {
-        string[] labels = { "续航优先", "省电", "均衡", "响应", "性能优先" };
-        for (int i = -2; i <= 2; i += detailed ? 1 : 2)
+        var mode = Card("离电开盖");
+        AddLive(mode, "ControlMode", "当前策略");
+        _modes.Add("auto", Symbol(OrbitGlyph.Auto, "恢复自动", () => Style.Send(new { Enabled = true, Mode = "auto" })));
+        _modes.Add("manual", Symbol(OrbitGlyph.Manual, "应用所选手动档位", ApplyManualTier));
+        _modes.Add("pause", Symbol(OrbitGlyph.Pause, "暂停自动调档", () => Style.Send(new { Enabled = false })));
+        mode.Controls.Add(Row("调度方式", _modes.Values.Cast<Control>().ToArray()));
+        mode.Controls.Add(Row("手动档位", _tier, Save("应用手动档位", ApplyManualTier)));
+        if (!_quick)
         {
-            int value = i;
-            var button = Style.Button(labels[value + 2], () => Style.Send(new { Bias = value }));
-            _biasButtons.Add(value, button);
+            string[] names = { "续航优先", "偏向续航", "均衡", "偏向性能", "性能优先" };
+            for (int i = -2; i <= 2; i++)
+            {
+                int bias = i;
+                var button = Symbol(OrbitArt.Mode(Math.Sign(i) + 1), names[i + 2], () => Style.Send(new { Bias = bias }));
+                button.GlyphScale = Math.Abs(i) == 1 ? .68f : 1;
+                _biasButtons.Add(i, button);
+            }
+            mode.Controls.Add(Row("全局偏好", _biasButtons.Values.Cast<Control>().ToArray()));
+            AddLive(mode, "Decision", "调度原因");
+            AddLive(mode, "Owner", "控制权");
         }
-        return Row("全局偏好", _biasButtons.Values.Cast<Control>().ToArray());
+        return mode;
     }
 
     private FlowLayoutPanel BoostRow()
     {
-        var durations = new[] { 5, 15, 30, 60, 0 };
-        return Row("时长（分钟）", durations.Select(minutes =>
+        foreach (int minutes in new[] { 5, 15, 30, 60, 0 })
         {
-            var button = Style.Button(minutes == 0 ? "取消" : minutes.ToString(), () => SendBoost(minutes));
+            Button button = minutes == 0 ? Symbol(OrbitGlyph.Cancel, "取消释放", () => SendBoost(0)) :
+                Style.Button(minutes.ToString(), () => SendBoost(minutes));
             button.AccessibleName = minutes == 0 ? "取消释放" : $"释放 {minutes} 分钟";
-            return (Control)button;
-        }).ToArray());
+            button.AutoSize = false;
+            button.MinimumSize = new Size(44, 44);
+            button.Size = button.MinimumSize;
+            if (button is ActionButton duration) duration.Plain = true;
+            _boostButtons.Add((minutes, button));
+        }
+        var row = Row("时长（分钟）", _boostButtons.Select(x => (Control)x.Button).ToArray());
+        foreach (var entry in _boostButtons) entry.Button.Margin = new Padding(1, 2, 1, 2);
+        return row;
     }
-
     private static FlowLayoutPanel Card(string title)
     {
         var card = new FlowLayoutPanel
         {
             FlowDirection = FlowDirection.TopDown, WrapContents = false, AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = Style.Card,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = Style.Bg,
             Padding = new Padding(16, 12, 16, 14), Margin = new Padding(0, 0, 0, 10)
         };
-        card.Controls.Add(Style.Label(title, 11, true));
+        card.Controls.Add(Style.Label(title, 10, true));
+        card.Paint += (_, e) =>
+        {
+            using var line = new Pen(Eclipse.Line);
+            e.Graphics.DrawLine(line, card.Padding.Left, 0, card.Width - card.Padding.Right, 0);
+        };
         card.ControlAdded += (_, e) =>
         {
             if (e.Control == null) return;
@@ -728,12 +1003,13 @@ internal sealed class CenterForm : Form
         return card;
     }
 
-    private static FlowLayoutPanel Page()
+    private static FlowLayoutPanel Page(bool columns = false)
     {
         var page = new FlowLayoutPanel
         {
-            Dock = DockStyle.Fill, AutoScroll = true, FlowDirection = FlowDirection.TopDown,
-            WrapContents = false, Padding = new Padding(14, 0, 14, 10), BackColor = Style.Bg
+            Dock = DockStyle.Fill, AutoScroll = true,
+            FlowDirection = columns ? FlowDirection.LeftToRight : FlowDirection.TopDown,
+            WrapContents = columns, Tag = columns, Padding = new Padding(14, 0, 14, 10), BackColor = Style.Bg
         };
         Eclipse.DarkScroll(page);
         page.ClientSizeChanged += (_, _) => FitCards(page);
@@ -741,41 +1017,51 @@ internal sealed class CenterForm : Form
         return page;
     }
 
-    private static void FitCards(FlowLayoutPanel page)
+    private static void FitCards(FlowLayoutPanel page, bool preparing = false)
     {
-        if (!page.Visible || page.ClientSize.Width <= page.Padding.Horizontal) return;
-        int width = page.ClientSize.Width - page.Padding.Horizontal;
+        if ((!page.Visible && !preparing) || page.ClientSize.Width <= page.Padding.Horizontal) return;
+        int availableWidth = page.ClientSize.Width - page.Padding.Horizontal;
+        bool paired = page.Tag is true && availableWidth >= UiScale.Units(page, 862);
+        int gap = paired ? UiScale.Units(page, 14) : 0;
+        int columnWidth = UiScale.Units(page, paired ? 115 : availableWidth < UiScale.Units(page, 470) ? 80 : 142);
+        int width = paired ? (availableWidth - gap) / 2 : availableWidth;
         page.SuspendLayout();
+        // Vertical flow drops the previous two-column scroll extent when the window narrows.
+        page.FlowDirection = paired ? FlowDirection.LeftToRight : FlowDirection.TopDown;
+        page.WrapContents = paired;
         // The quick overview also hosts a standalone back button.
         foreach (var card in page.Controls.OfType<FlowLayoutPanel>())
         {
             card.SuspendLayout();
+            bool left = paired && page.Controls.GetChildIndex(card) % 2 == 0;
+            page.SetFlowBreak(card, paired && !left);
+            card.Margin = new Padding(0, 0, left ? gap : 0, UiScale.Units(page, 10));
             card.MinimumSize = new Size(width, 0);
+            card.MaximumSize = new Size(width, 0);
             int inside = width - card.Padding.Horizontal;
             foreach (Control child in card.Controls)
             {
                 int available = Math.Max(1, inside - child.Margin.Horizontal);
+                if (child is ReadingLabel reading)
+                {
+                    reading.Arrange(available, columnWidth);
+                    continue;
+                }
                 // Keep explicit plot and grid heights when constraining wrapping text.
-                int height = child.AutoSize ? 0 : child.MinimumSize.Height;
+                int height = child.AutoSize ? 0 : Math.Max(child.MinimumSize.Height, child.Height);
                 child.MaximumSize = new Size(available, height);
                 if (child is FlowLayoutPanel row)
                 {
                     var caption = row.Controls[0];
-                    // At narrow widths keep each group of actions together below its label.
-                    bool stacked = available < caption.MinimumSize.Width * 4 && row.Controls.Count > 2;
-                    row.SetFlowBreak(caption, stacked);
+                    if (caption is Label && caption.MinimumSize.Width > 0)
+                        caption.MinimumSize = new Size(columnWidth, 0);
+                    if (caption is Label && caption.MinimumSize.Width == 0)
+                        caption.MaximumSize = new Size(Math.Max(1, available - caption.Margin.Horizontal), 0);
+                    int group = row.Controls.Cast<Control>().Skip(1).Sum(control => control.Width + control.Margin.Horizontal);
+                    bool hasActions = row.Controls.Cast<Control>().Skip(1).Any(control => control is not Label);
+                    bool stacked = hasActions && available < caption.Width + caption.Margin.Horizontal + group;
+                    row.SetFlowBreak(caption, stacked || caption is Label && caption.MinimumSize.Width == 0);
                     int space = stacked ? available : available - caption.Width - caption.Margin.Horizontal;
-                    var buttons = row.Controls.OfType<Button>().ToArray();
-                    if (buttons.Length >= 3)
-                    {
-                        int groupWidth = Math.Min(space, caption.MinimumSize.Width * 7 / 2);
-                        foreach (var button in buttons)
-                        {
-                            int cellWidth = Math.Max(1, groupWidth / buttons.Length - button.Margin.Horizontal);
-                            button.MinimumSize = new Size(cellWidth, button.MinimumSize.Height);
-                            button.MaximumSize = new Size(cellWidth, 0);
-                        }
-                    }
                     foreach (Control part in row.Controls)
                     {
                         if (part != caption && part is Label or FlowLayoutPanel)
@@ -796,96 +1082,119 @@ internal sealed class CenterForm : Form
         var row = new FlowLayoutPanel
         {
             AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            WrapContents = true, BackColor = Style.Card
+            WrapContents = true, BackColor = Style.Bg
         };
         var caption = Style.Label(title, 10, false, Style.Dim);
-        caption.MinimumSize = new Size(_quick ? 112 : 150, 0);
-        caption.Margin = new Padding(2, 9, 6, 7);
+        caption.MinimumSize = new Size(_quick ? 78 : 146, 0);
+        caption.Margin = new Padding(2, controls.Any(c => c is not Label) ? 13 : 9, 6, 7);
         row.Controls.Add(caption);
         foreach (Control control in controls)
         {
+            if (control is ChoiceButton or NumberField) control.AccessibleName = title;
             control.Margin = control is Label or TextBox ? new Padding(3, 9, 3, 7) : new Padding(3, 2, 3, 2);
             row.Controls.Add(control);
         }
         return row;
     }
 
-    private Control SettingToggle(string title, string path, string patchName)
+    private Control SettingToggle(string title, string name)
     {
-        bool initial = GetBool(path, false);
-        var toggle = new CheckBox
-        {
-            Text = initial ? "已开启" : "已关闭", Checked = initial, AutoSize = true,
-            ForeColor = Style.Fg, BackColor = Color.Transparent, Padding = new Padding(4),
-            Margin = new Padding(4)
-        };
-        toggle.AutoSize = false;
-        toggle.Size = new Size(90, 44);
-        toggle.TextAlign = ContentAlignment.MiddleCenter;
-        toggle.Appearance = Appearance.Button;
-        Eclipse.ButtonStyle(toggle);
-        toggle.FlatAppearance.CheckedBackColor = Eclipse.Hover;
-        toggle.Click += async (_, _) =>
-        {
-            bool requested = toggle.Checked;
-            toggle.Enabled = false;
-            string? error = await PilotState.Send(new Dictionary<string, object> { [patchName] = requested });
-            if (toggle.IsDisposed) return;
-            toggle.Checked = error == null ? requested : !requested;
-            toggle.Text = toggle.Checked ? "已开启" : "已关闭";
-            toggle.Enabled = true;
-            if (error != null) MessageBox.Show(this, error, "ROGX Pilot");
-        };
+        var toggle = new QuietSwitch { AccessibleName = title };
+        _switches.Add(name, toggle);
+        toggle.Click += (_, _) => Style.Send(new Dictionary<string, object> { [name] = !toggle.Checked });
         return Row(title, toggle);
     }
-
-    private Button TierButton() => Style.Button("应用档位", ApplyManualTier);
     private void ApplyManualTier() => Style.Send(new { Enabled = true, Mode = "manual", ManualTier = _tier.SelectedItem?.ToString() ?? "Work" });
     private int ChargeLimitValue() => _charge.SelectedIndex <= 0 ? 0 : _charge.SelectedIndex + 59;
     private int RefreshRateValue() => _refresh.SelectedIndex switch { 1 => 60, 2 => 180, _ => 0 };
-    private static void SendBoost(int minutes) => Style.Send(new { BoostMinutes = minutes });
+    private void SendBoost(int minutes)
+    {
+        if (Readings.BoostEnd != null && minutes != 0)
+        {
+            PilotState.Notify("已有临时设置，请先取消");
+            return;
+        }
+        Style.Send(new { BoostMinutes = minutes });
+    }
 
     private void SelectScene(string scene)
     {
         _scene.SelectedItem = scene;
         RefreshSceneCaption();
-        SelectPage(2);
     }
 
-    private void SaveSceneBias()
+    private async void SaveSceneBias()
     {
         string scene = _scene.SelectedItem?.ToString() ?? Scenes[0];
-        Style.Send(new { Scene = scene, SceneBias = (int)_sceneBias.Value });
+        int original = GetInt("Options.SceneBiases." + scene, 0);
+        if (original != _loadedBias)
+        {
+            LoadSelectedSceneBias();
+            PilotState.Notify("场景已变更，请核对后重新设置", true);
+            return;
+        }
+        int next = (int)_sceneBias.Value;
+        if (next == original) { PilotState.Notify("当前已是该偏好"); return; }
+        if (await PilotState.Send(new { Scene = scene, SceneBias = next }) != null || IsDisposed) return;
+        _sceneBefore[scene] = original;
+        if (Equals(_scene.SelectedItem, scene)) _loadedBias = next;
+        RefreshSceneCaption();
+    }
+
+    private async void UndoScene()
+    {
+        string scene = _scene.SelectedItem?.ToString() ?? Scenes[0];
+        if (!_sceneBefore.TryGetValue(scene, out int old)) return;
+        if (_loadedBias != GetInt("Options.SceneBiases." + scene, 0)) { PilotState.Notify("请先核对最新场景值", true); return; }
+        if (await PilotState.Send(new { Scene = scene, SceneBias = old }) != null || IsDisposed) return;
+        _sceneBefore.Remove(scene);
+        if (Equals(_scene.SelectedItem, scene)) _sceneBias.Value = _loadedBias = old;
+        RefreshSceneCaption();
     }
 
     private void RefreshSceneCaption()
     {
         string scene = _scene.SelectedItem?.ToString() ?? Scenes[0];
-        foreach (var pair in _sceneButtons) Eclipse.Select(pair.Value, pair.Key == scene);
-        string biasPath = "Options.SceneBiases." + scene;
-        _sceneCaption.Text = $"{SceneTitle(scene)} · 保存值 {PilotState.Get(biasPath, "0")}";
+        foreach (var pair in _sceneButtons) pair.Value.Selected = pair.Key == scene;
+        if (_undoScene != null) _undoScene.Enabled = PilotClient.Writable && !PilotState.Sending && _sceneBefore.ContainsKey(scene);
+        _sceneCaption.Text = Readings.Connected ? $"{SceneTitle(scene)}    /    已存 {PilotState.Get("Options.SceneBiases." + scene, "0")}" : "等待场景设置";
+        if (_quick || _selectedPage != 2) return;
+        string path = "Diagnostics.SceneProfiles." + scene;
+        bool known = Node(path) is JsonObject;
+        bool dynamicTier = GetBool(path + ".Dynamic", scene.EndsWith("_BAT_Open", StringComparison.Ordinal));
+        Set("SceneScope", !Readings.Connected ? "等待连接" : dynamicTier ? "自动调度时叠加到全局偏好" : "固定档仅保存偏好");
+        Set("SceneMode", !known ? "等待场景信息" : dynamicTier ? "按负载动态调节" :
+            GetBool(path + ".Fallback", false) ? "固定档 · 沿用交流供电配置" : "固定档");
+        string request = GetBool("ProfileAccepted", false) && PilotState.Get("OwnerMode") == "DaemonOwned"
+            ? PilotState.Get("AppliedPpt", "等待确认") : "等待确认";
+        Set("SceneActual", request);
+        bool current = scene == PilotState.Get("ActiveScenario");
+        string Target(string key) => PilotState.Get(path + "." + key);
+        Set("ScenePower", !known ? "—" : dynamicTier ? (current ? request : "随档位变化") :
+            $"{Target("SplW")} / {Target("SpptW")} / {Target("FpptW")} W");
+        Set("SceneEpp", !known ? "—" : dynamicTier ? "随档位变化" : $"EPP {Target("Epp")}");
     }
 
     private void LoadSelectedSceneBias()
     {
         string scene = _scene.SelectedItem?.ToString() ?? Scenes[0];
-        _sceneBias.Value = Clamp(GetInt("Options.SceneBiases." + scene, 0), -2, 2);
+        _loadedBias = GetInt("Options.SceneBiases." + scene, 0);
+        _sceneBias.Value = Clamp(_loadedBias, -2, 2);
     }
 
     private void SendFeedback(string category)
     {
         string app = PilotState.Get("AppId", "");
-        if (!IsAppId(app)) { MessageBox.Show("当前没有可用的本地 AppId。", "ROGX Pilot"); return; }
+        if (!IsAppId(app)) { PilotState.Notify("请先切换到需要纠正的应用", true); return; }
         Style.Send(new { Feedback = category, AppId = app });
     }
 
     private void SendPlacement(bool allow)
     {
-        string app = _appId.Text.Trim();
-        if (!IsAppId(app)) { MessageBox.Show("AppId 需为 32 位十六进制本地哈希。", "ROGX Pilot"); return; }
+        string app = PilotState.Get("AppId", "");
+        if (!IsAppId(app)) { PilotState.Notify("请先切换到目标应用", true); return; }
         Style.Send(new { PlacementApp = app, AllowPlacement = allow });
     }
-
     private static bool IsAppId(string value) =>
         value.Length == 32 && value.All(c => c is >= '0' and <= '9' or >= 'a' and <= 'f');
 
@@ -898,8 +1207,89 @@ internal sealed class CenterForm : Form
 
     private void RefreshLiveState()
     {
-        if (IsDisposed) return;
-        string Get(string path, string fallback = "—") => PilotState.Get(path, fallback);
+        if (IsDisposed || !Visible || WindowState == FormWindowState.Minimized) return;
+        if (_quick && _selectedPage == 0)
+        {
+            _live["Footer"].Visible = false;
+            _quickOrbit?.RefreshReading();
+            return;
+        }
+
+        string stamp = DateTime.TryParse(Get("UpdatedAt"), out var time) ? $"采样于 {time.ToLocalTime():HH:mm:ss}" : "等待快照";
+        bool notice = PilotState.Notice.Length != 0;
+        _live["Footer"].Visible = !_quick || _selectedPage != 0 && notice;
+        Set("Footer", notice ? PilotState.Notice : PilotState.SnapshotStatus + "    ·    " + (Readings.Connected ? stamp : LastSample()), PilotState.Error ? Style.Amber : Style.Dim);
+        if (_selectedPage == (_quick ? 1 : 0))
+        {
+            RefreshOverview(stamp);
+            return;
+        }
+
+        bool writable = PilotClient.Writable && !PilotState.Sending;
+        foreach (var (owner, sync) in _syncActions)
+            if (_body.Controls[_selectedPage].Contains(owner)) sync(writable);
+        if (_selectedPage == (_quick ? 3 : 1)) RefreshControls(writable);
+        else if (_quick) RefreshBoost(writable);
+        else if (_selectedPage == 2)
+        {
+            ShowCurrentScene();
+            Set("Owner", OwnerStatus);
+            Set("PptMatch", Readings.PptStatus);
+            RefreshSceneCaption();
+        }
+        else if (_selectedPage == 3) RefreshApplications(writable);
+        else if (_selectedPage == 4) RefreshDiagnostics(stamp, writable);
+    }
+
+    private static string Get(string path, string fallback = "—") => PilotState.Get(path, fallback);
+    private static string CoreConfig => Node("AppliedCoreOffsets") is JsonArray { Count: 16 } ? "逐核 × 16" : Get("AppliedCo", "未知");
+    private static string IdleTime => int.TryParse(Get("IdleMs"), out int idleMs) ? $"闲置 {Math.Max(0, idleMs) / 1000} 秒" : "活动时间未知";
+    private static string OwnerName => Get("OwnerMode", "控制权未知") switch
+    {
+        "DaemonOwned" => "Pilot 管理", "AcActive" => "奥创管理", _ => "控制权待确认"
+    };
+    private static string OwnerStatus => OwnerName + (GetBool("ProfileAccepted", false) ? " · 配置已接受" : " · 未确认写入");
+    private static string ChargeLimit => Readings.Value("Diagnostics.ChargeLimit") is double chargeLimit && chargeLimit is >= 50 and <= 100 ? $"充电上限 {chargeLimit:0}%" : "充电上限待确认";
+
+    private static string Decision()
+    {
+        string decision = Get("Decision", "等待守护进程状态");
+        if (decision.StartsWith("帧时间反馈")) decision = "帧时间反馈 · " + Readings.Tier(Get("LoadTier"));
+        return decision;
+    }
+
+    private void ShowCurrentScene()
+    {
+        string scene = Get("ActiveScenario", "等待场景");
+        Set("Scenario", Scenes.Contains(scene) ? SceneTitle(scene) : "场景待确认");
+    }
+
+    private void RefreshOverview(string stamp)
+    {
+        string decision = Decision();
+        string scene = Get("ActiveScenario", "等待场景");
+        string lid = Node("LidOpen") == null || !GetBool("LidKnown", true) ? "开合盖待确认" : GetBool("LidOpen", false) ? "开盖" : "合盖";
+        if (_sourceDetails?.Visible == true)
+        {
+            RefreshSources(stamp, decision, lid);
+            return;
+        }
+        string location = scene.StartsWith("Home_") ? "在家" : scene.StartsWith("Away_") ? "外出" : "位置待确认";
+        Set("OverviewScene", Readings.Connected ? $"{location}    /    {lid}" : "设备状态");
+        Set("OverviewEstimate", !Readings.Connected ? PilotState.SnapshotStatus : Readings.BatteryMode ? Readings.Forecast + "    ·    " + Readings.Power : Readings.Percent + "    ·    " + Readings.Supply);
+        string charging = Readings.ExternalFlow;
+        Set("OverviewPower", !Readings.Connected ? LastSample() : Readings.External ? ChargeLimit + charging : Readings.Percent + "    ·    " + Readings.Supply + "    ·    " + (Node("Energy") == null ? Readings.Missing("Energy") : Readings.Age("Energy.SampledUtc")));
+        var strongest = new[] { ("计算引擎", "ComputeBusyPercent"), ("视频引擎", "VideoBusyPercent"), ("3D 引擎", "GpuBusyPercent"), ("CPU", "CpuBusyPercent") }
+            .Select(engine => (Name: engine.Item1, Value: Readings.Value(engine.Item2))).MaxBy(item => item.Value);
+        string impact = strongest.Value is >= 10 ? $"{strongest.Name} {strongest.Value:0}%" : Readings.Tier(Get("LoadTier"));
+        Set("Impact", Readings.Connected ? impact + "    ·    " + decision : "等待新的采样");
+        Set("OverviewAction", Readings.Connected ? $"{Readings.Action}    ·    {OwnerName}" : "");
+        _overviewOrbit?.RefreshReading();
+        _overviewGraph?.SetHistory(Node("History"));
+    }
+
+    private void RefreshSources(string stamp, string decision, string lid)
+    {
         string Num(string path, string unit, string format = "0.0")
         {
             JsonNode? node = Node(path);
@@ -907,90 +1297,151 @@ internal sealed class CenterForm : Form
                 System.Globalization.CultureInfo.InvariantCulture, out double number) && double.IsFinite(number)
                 ? $"{number.ToString(format, System.Globalization.CultureInfo.CurrentCulture)} {unit}" : "—";
         }
-
-        Set("Connection", Get("UpdatedAt", "等待守护进程" ) == "等待守护进程" ? "等待状态" : "守护进程在线", Style.Fg);
-        string stamp = DateTime.TryParse(Get("UpdatedAt"), out var time) ? time.ToString("HH:mm:ss") : "等待快照";
-        string co = Node("AppliedCoreOffsets") is JsonArray { Count: 16 } ? "逐核 × 16" : Get("AppliedCo", "未知");
-        Set("Updated", stamp == "等待快照" ? stamp : $"更新于 {stamp}", Style.Dim);
-        Set("Decision", Get("Decision", "等待守护进程状态") + " · " + Get("Category", "未分类"), Style.Fg);
+        Set("Connection", Readings.Connected && !PilotClient.Writable ? "只读 · 控制接口不兼容或不可用" : PilotState.SnapshotStatus, Style.Fg);
+        Set("Updated", stamp, Style.Dim);
+        Set("Decision", decision + " · " + CategoryName(Get("Category")), Style.Fg);
         string mode = Get("Options.Mode", "auto");
         bool enabled = GetBool("Options.Enabled", true);
-        Set("Mode", !enabled ? "暂停（控制已禁用）" : mode == "manual" ? "手动档" : "自动控制", enabled ? Style.Fg : Color.FromArgb(255, 191, 112));
-        int bias = GetInt("Options.Bias", int.MinValue);
-        foreach (var pair in _biasButtons) Eclipse.Select(pair.Value, pair.Key == bias);
-        Set("ControlMode", $"{(!enabled ? "暂停" : mode == "manual" ? "手动" : "自动")} · 当前{TierName(Get("LoadTier"))} · 手动预设{TierName(Get("Options.ManualTier"))} · 偏置 {Get("Options.Bias")}");
-        string scene = Get("ActiveScenario", "等待场景");
-        Set("Scenario", Scenes.Contains(scene) ? SceneTitle(scene) : Get("ActiveScenarioLabel", scene));
-        string owner = Get("OwnerMode", "控制权未知") switch
-        {
-            "DaemonOwned" => "守护进程管理", var other => other
-        };
-        Set("Owner", owner + (GetBool("ProfileAccepted", false) ? " · 配置已接受" : " · 未确认写入"));
+        Set("Mode", !Readings.Connected ? "等待状态" : !enabled ? "暂停自动调档" : mode == "manual" ? "手动档" : "自动控制", enabled ? Style.Fg : Style.Amber);
+        ShowCurrentScene();
+        Set("Owner", OwnerStatus);
         Set("Tier", TierName(Get("LoadTier", "未知")));
-        Set("Profile", $"PPT {Get("AppliedPpt", "未应用")} · EPP {Get("TargetEpp")} · CO {co} · {Get("AppliedCoStatus", "无状态")}");
-        Set("Input", $"{Get("InputKind", "未知输入")} · 空闲 {Get("IdleMs", "—")} ms · 前台 {Get("AppId", "未知应用")}");
-        string power = Get("PowerSource", "未知") switch { "BAT" => "电池", "PD" => "USB-C PD", "AC" => "交流电源", var x => x };
-        string lid = Node("LidOpen") == null ? "—" : GetBool("LidOpen", false) ? "开盖" : "合盖";
-        string battery = Node("BatteryPercent") == null ? "—" : Get("BatteryPercent") + "%";
-        Set("Battery", $"{power} · {battery} · {lid}");
-        Set("WholePower", Get("PowerSource") switch { "BAT" => Num("Energy.Watts", "W"), "PD" or "AC" => "外接供电", _ => "—" });
-        Set("Forecast", Num("MinutesLeft", "分钟", "0") + (GetInt("Options.TargetMinutes", 0) == 0 ? " · 未设目标" : " · 目标 " + Get("Options.TargetMinutes") + " 分钟"));
-        Set("BatteryEnergy", $"{Num("Energy.RemainingWh", "Wh")} / {Num("Energy.FullWh", "Wh")} · 充电 {Num("Energy.ChargeWatts", "W")}");
-        Set("CpuPower", Num("Sensors.CoreWatts", "W"));
-        Set("PackagePower", Num("Sensors.PackageWatts", "W") + "（FAST PPT，非独立 SoC 功率）");
-        Set("SocPower", "未知（快照没有独立 SoC 功率传感器）", Style.Dim);
-        Set("GpuPower", "未知（快照没有 GPU 功率传感器）", Style.Dim);
-        Set("GpuLoad", $"3D {Get("GpuBusyPercent")}% · 计算 {Get("ComputeBusyPercent")}% · 视频 {Get("VideoBusyPercent")}% · GFX {Num("Sensors.GfxMHz", "MHz", "0")}");
-        Set("Temperature", $"CPU {Get("CpuTempC", "未知")}°C · APU {Num("Sensors.Temp", "°C")} · 风扇 CPU {Get("CpuFanRpm100")} · GPU {Get("GpuFanRpm100")}");
-        Set("FrameStatus", DescribeObject(Node("Diagnostics.Frames"), "帧采集未启用或状态不可用"));
-        Set("FrameDecision", DescribeObject(Node("Diagnostics.Efficiency"), "暂无帧时间控制决策"));
+        Set("Profile", $"PPT {Get("AppliedPpt", "待确认")} · EPP {Get("TargetEpp")} · CO {CoreConfig} · {Readings.CoStatus}");
+        Set("Input", $"{InputKindName(Get("InputKind"))} · {IdleTime}");
+        Set("Battery", $"{Readings.Supply} · {Readings.Percent} · {lid}");
+        Set("WholePower", Readings.Power);
+        Set("Forecast", Readings.Forecast + (Readings.BatteryMode && GetInt("Options.TargetMinutes", 0) > 0
+            ? " · 目标 " + Readings.Duration(GetInt("Options.TargetMinutes", 0)) : ""));
+        Set("BatteryEnergy", Node("Energy") != null ? $"{Num("Energy.RemainingWh", "Wh")} / {Num("Energy.FullWh", "Wh")}" : Readings.Missing("Energy"));
+        Set("BatterySource", Node("Energy") == null ? Readings.Missing("Energy") : "系统电池 · " + Readings.Age("Energy.SampledUtc"));
+        Set("SensorSource", Node("Sensors") == null ? Readings.Missing("Sensors") : "SMU · " + Readings.Age("Sensors.SampledUtc"));
+        Set("PptMatch", Readings.PptStatus);
+        Set("CpuPower", Num("Sensors.CoreWatts", "W", "0.000"));
+        Set("PackagePower", Num("Sensors.PackageWatts", "W"));
+        Set("SocPower", Readings.Domain("Soc"), Style.Dim);
+        Set("GpuPower", Readings.Domain("Gpu"), Style.Dim);
+        Set("GpuLoad", $"3D {Num("GpuBusyPercent", "%", "0.##")} · 计算 {Num("ComputeBusyPercent", "%", "0.##")} · 视频 {Num("VideoBusyPercent", "%", "0.##")} · {Num("Sensors.GfxMHz", "MHz", "0")}");
+        string Fan(string key) => Readings.Value(key) is double rpm && rpm is >= 0 and <= 150 ? $"{rpm * 100:0} rpm" : "—";
+        Set("Temperature", $"CPU {TemperatureText(Get("CpuTempC"))} · Tctl {Num("Sensors.Temp", "°C")} · 核显 {Num("Sensors.GfxTempC", "°C")} · 风扇 {Fan("CpuFanRpm100")} / {Fan("GpuFanRpm100")}");
+        Set("FrameStatus", FrameSummary(Node("Diagnostics.Frames")));
+        Set("FrameDecision", FrameDecisionSummary(Node("Diagnostics.Efficiency")));
         Set("Boost", GetBoostText());
-        Set("Wake", Get("WakeSource", "当前快照没有唤醒来源"));
-        Set("App", $"{Get("AppId", "无前台应用")} · 分类 {Get("Category", "unknown")} · {Get("InputKind", "无输入类型")}");
-        Set("Activity", $"关键后台 {Get("Diagnostics.BackgroundCritical", "未知")} · 全屏 {Get("Diagnostics.Fullscreen", "未知")} · 空闲 {Get("IdleMs", "未知")} ms");
-        Set("Placement", $"全局 {BoolText(GetBool("Options.SoftPlacement", false))} · 授权应用 {CountArrayOrObject(Node("Options.PlacementApps"))}");
-        Set("Background", $"关键后台保护 {Get("Diagnostics.BackgroundCritical", "未知")} · 后台节能 {BoolText(GetBool("Options.EcoBackground", false))}");
-        Set("Foreground", $"{Get("Category", "unknown")} · 全屏 {Get("Diagnostics.Fullscreen", "未知")} · AppId {Get("AppId", "无")}");
-        Set("HistorySummary", HistorySummaryText());
-        Set("CoStatus", $"CO {co} · {Get("AppliedCoStatus", "无状态")}");
-        Set("Telemetry", Get("Telemetry", "固件遥测暂不可用"));
-        Set("Ccd", DescribeObject(Node("Diagnostics.CoreProfile"), "双 CCD 画像暂无"));
-        Set("Thermal", $"保护 {Get("Diagnostics.ThermalHold", "未知")} · 温度 {Get("CpuTempC", "未知")}°C · 平板模式 {Get("TabletMode", "未知")}");
-        Set("Blocked", DescribeObject(Node("Diagnostics.Blocked"), "无阻止诊断"));
-        Set("Services", DescribeObject(Node("AcServices"), "Armoury Crate 服务状态不可用"));
-        Set("Action", Get("LastAction", "暂无最近操作"));
-        Set("Learning", $"学习 {BoolText(GetBool("Options.Learn", false))} · 自适应帧率 {BoolText(GetBool("Options.AdaptiveFrames", false))} · 后台节能 {BoolText(GetBool("Options.EcoBackground", false))}");
-        Set("HistoryRange", HistoryRangeText());
-        Set("Efficiency", DescribeObject(Node("Diagnostics.Efficiency"), "暂无个性化能效样本"));
-        Set("Endurance", DescribeObject(Node("Diagnostics.Endurance"), "暂无续航模型状态"));
-        string charge = Node("Diagnostics.ChargeLimit") == null ? "未知" : Get("Diagnostics.ChargeLimit") + "%";
-        string limit = Get("Options.ChargeLimit") switch { "0" => "自动", "—" => "—", var n => n + "%" };
-        Set("ChargeStatus", $"实际 {charge} · 设置 {limit}");
-        RefreshSceneCaption();
-        if (!_quick && _selectedPage == 4)
+        Set("Wake", Readings.Wake);
+    }
+
+    private void RefreshControls(bool writable)
+    {
+        SyncEditors();
+        string mode = Get("Options.Mode", "auto");
+        bool enabled = GetBool("Options.Enabled", true);
+        int bias = GetInt("Options.Bias", int.MinValue);
+        foreach (var pair in _biasButtons)
         {
-            RefreshCoreGrid();
-            _historyGraph.SetHistory(Node("History"));
+            pair.Value.Selected = pair.Key == bias;
+            pair.Value.Enabled = writable;
         }
-        Set("Footer", $"{owner}    ·    轮询间隔 {Get("PollMs")} ms", Style.Dim);
-        _orbitDisc?.Invalidate();
+        foreach (var pair in _modes)
+        {
+            pair.Value.Selected = Readings.Connected && pair.Key == (enabled ? mode : "pause");
+            pair.Value.Enabled = writable;
+        }
+        Set("ControlMode", !Readings.Connected ? "等待状态" : $"{(!enabled ? "暂停" : mode == "manual" ? "手动" : "自动")} · {Readings.Tier(Get("LoadTier"))} · {Readings.Supply}");
+        Set("RefreshStatus", Readings.Value("Diagnostics.DisplayHz") is double hz && hz is >= 20 and <= 500
+            ? $"{hz:0} Hz" : "等待读取显示器");
+        string cap = ChargeLimit;
+        string limit = Get("Options.ChargeLimit") switch { "0" => "自动", "—" => "—", var n => n + "%" };
+        Set("ChargeStatus", Readings.Connected && limit != "—" && cap == "充电上限 " + limit ? cap : $"{cap} · 设置 {limit}");
+        if (_quick) return;
+        Set("Decision", Decision() + " · " + CategoryName(Get("Category")), Style.Fg);
+        Set("Owner", OwnerStatus);
+        Set("FrameStatus", FrameSummary(Node("Diagnostics.Frames")));
+        Set("FrameTail", FrameTail(Node("Diagnostics.Frames")));
+        RefreshBoost(writable);
+    }
+
+    private void RefreshBoost(bool writable)
+    {
+        foreach (var (minutes, button) in _boostButtons)
+            button.Enabled = writable && (minutes == 0) == (Readings.BoostEnd != null);
+        Set("Boost", GetBoostText());
+    }
+
+    private void RefreshApplications(bool writable)
+    {
+        foreach (var pair in _switches)
+        {
+            pair.Value.Checked = GetBool("Options." + pair.Key, false);
+            pair.Value.Enabled = writable;
+        }
+        Set("App", $"{CategoryName(Get("Category"))} · {InputKindName(Get("InputKind"))}");
+        Set("Activity", $"全屏 {OptionalBooleanText("Diagnostics.Fullscreen")} · {IdleTime}");
+        bool allowed = (Node("Options.PlacementApps") as JsonArray)?.Any(app => app?.ToString() == Get("AppId")) == true;
+        Set("Placement", !IsAppId(Get("AppId")) ? "等待应用活动" : (allowed ? "已允许" : "未授权") + " · 共 " + CountArrayOrObject(Node("Options.PlacementApps")));
+        Set("Background", Node("Diagnostics.BackgroundCritical") == null ? "后台状态待确认" :
+            GetBool("Diagnostics.BackgroundCritical", false) ? "有重要后台任务 · 优先保证响应" : "未检测到重要后台任务");
+        Set("TaskStatus", Readings.TaskStatus);
+        Set("TaskHint", Readings.TaskHint);
+        string learning = !GetBool("Options.Learn", false) ? "已关闭" : Readings.AppPaused ? "已暂停此应用" : Get("Options.LearnMode") switch
+        {
+            "observe" => "只记录建议", "frozen" => "只用已有样本", "adaptive" => "学习并用于调度", _ => "等待服务升级"
+        };
+        Set("LearningMode", Readings.Connected ? learning : "等待连接");
+        int jobs = GetInt("Diagnostics.Learning.Completions", -1);
+        int windows = GetInt("Diagnostics.Learning.Windows", -1);
+        Set("Evidence", jobs < 0 || windows < 0 ? "等待样本信息" :
+            (jobs + windows == 0 ? "暂无有效样本" : $"任务 {jobs} 次 · 帧窗口 {windows} 组") + (Readings.AppPaused ? " · 已暂停" : ""));
+        int seen = GetInt("Diagnostics.Learning.CurrentSamples", 0);
+        int lower = GetInt("Diagnostics.Learning.LowerSamples", 0);
+        Set("Comparison", !Readings.BatteryMode ? "离电后按档位比较" : $"第 {GetInt("Options.TaskSeries", 1)} 组 · 当前档 {seen} 次 · 低一档 {lower} 次");
+        Set("Suggestion", Node("Diagnostics.LearnedTier") != null ? Readings.Tier(Get("Diagnostics.LearnedTier")) :
+            !Readings.BatteryMode || !GetBool("Options.Learn", false) || Readings.AppPaused ? "未启用对照" :
+            Math.Min(seen, lower) < 3 ? "相邻两档各需 3 次" : "沿用规则档位");
+    }
+
+    private void RefreshDiagnostics(string stamp, bool writable)
+    {
+        Set("FrameStatus", FrameSummary(Node("Diagnostics.Frames")));
+        Set("FrameDecision", FrameDecisionSummary(Node("Diagnostics.Efficiency")));
+        Set("Wake", Readings.Wake);
+        if (_rollbackAsk != null) _rollbackAsk.Enabled = writable;
+        if (!writable && _rollbackConfirm != null) _rollbackConfirm.Visible = false;
+        Set("HistorySummary", HistorySummaryText());
+        Set("CoStatus", $"CO {CoreConfig} · {Readings.CoStatus}");
+        Set("Telemetry", TelemetrySummary(Get("Telemetry", "")));
+        Set("Ccd", CoreProfileSummary(Node("Diagnostics.CoreProfile")));
+        Set("Thermal", $"温控保护 {OptionalBooleanText("Diagnostics.ThermalHold")} · CPU {TemperatureText(Get("CpuTempC"))} · 平板模式 {OptionalBooleanText("TabletMode")}");
+        Set("Blocked", Node("Diagnostics.Blocked") is JsonValue blocked && blocked.TryGetValue<bool>(out bool isBlocked)
+            ? (isBlocked ? "逐核 CO 已保护性停用" : "逐核 CO 保护未触发")
+            : "阻止状态未知");
+        Set("Services", ServiceSummary(Node("AcServices")));
+        Set("Action", Readings.Action);
+        Set("Learning", !Readings.Connected ? "等待连接" : $"学习 {BoolText(GetBool("Options.Learn", false))} · 自适应帧率 {BoolText(GetBool("Options.AdaptiveFrames", false))} · 后台节能 {BoolText(GetBool("Options.EcoBackground", false))}");
+        Set("HistoryRange", HistoryRangeText());
+        Set("Efficiency", EfficiencySummary(Node("Diagnostics.Efficiency")));
+        Set("Endurance", EnduranceSummary(Node("Diagnostics.Endurance")));
+        Set("ClientVersion", $"{LocalReport.ClientDetails} · {(PilotState.PreviewMode ? "本机预览" : "验证版")}");
+        Set("ServiceVersion", $"{LocalReport.ServiceDetails} · 协议{LocalReport.Protocol}");
+        Set("ProbeVersion", LocalReport.ProbeDetails);
+        Set("HardwareVersion", LocalReport.HardwareDetails);
+        Set("Health", Readings.Connected ? stamp : LastSample());
+        RefreshCoreGrid();
+        _historyGraph.SetHistory(Node("History"));
     }
 
     private void Set(string key, string text, Color? color = null)
     {
         foreach (var item in _readings)
         {
-            if (item.Key != key || item.View.IsDisposed) continue;
+            if (item.Key != key || item.View.IsDisposed || !_body.Controls[_selectedPage].Contains(item.View)) continue;
             item.View.Text = text;
             item.View.AccessibleDescription = text;
-            _quickTips.SetToolTip(item.View, text);
             if (color.HasValue) item.View.ForeColor = color.Value;
         }
-        if (_live.TryGetValue(key, out var label) && !label.IsDisposed)
+        if (_live.TryGetValue(key, out var label) && !label.IsDisposed && label.Visible)
         {
             label.Text = text;
             label.AccessibleDescription = text;
-            _quickTips.SetToolTip(label, text);
+            if (_quickTips.GetToolTip(label) != text) _quickTips.SetToolTip(label, text);
             if (color.HasValue) label.ForeColor = color.Value;
         }
     }
@@ -1015,46 +1466,147 @@ internal sealed class CenterForm : Form
         return node is JsonValue value && value.TryGetValue<bool>(out bool result) ? result : fallback;
     }
 
-    private static string DescribeObject(JsonNode? node, string fallback)
+    private static string LastSample() => PilotState.LastGoodSampleUtc is DateTimeOffset last
+        ? $"上次有效 {last.ToLocalTime():HH:mm:ss}" : "尚无有效采样";
+
+    private static string OptionalBooleanText(string path) => PilotState.Get(path).ToLowerInvariant() switch
     {
-        if (node is null) return fallback;
-        if (node is JsonValue scalar) return scalar.ToString();
-        if (node is JsonArray array) return array.Count == 0 ? "0 条" : $"{array.Count} 项 · " + string.Join(" · ", array.Take(4).Select(Compact));
-        if (node is JsonObject obj) return obj.Count == 0 ? "暂无项目" : string.Join(" · ", obj.Take(5).Select(pair => pair.Key + " " + Compact(pair.Value)));
-        return fallback;
+        "true" or "1" => "开启", "false" or "0" => "关闭", _ => "待确认"
+    };
+    private static string CategoryName(string? category) => category switch
+    {
+        "game" => "游戏", "video" => "视频", "browser" => "浏览器",
+        "development" => "开发", "remote" => "远程", "office" => "办公",
+        "other" => "其他", _ => "分类未知"
+    };
+
+    private static string InputKindName(string? inputKind) => inputKind switch
+    {
+        "input" => "有输入活动", "foreground" => "前台切换", "idle" => "空闲", _ => "输入待确认"
+    };
+
+    private static string TemperatureText(string? value) =>
+        double.TryParse(value, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out double celsius)
+            && double.IsFinite(celsius) && celsius is >= 0 and <= 120
+            ? $"{celsius:0}°C" : "未知";
+
+    private static string TelemetrySummary(string telemetry)
+    {
+        if (Node("Sensors") != null) return (PilotState.Get("Sensors.Quality") == "partial" ? "部分读数异常 · " : "固件采样有效 · ") + Readings.Age("Sensors.SampledUtc");
+        if (telemetry.StartsWith("TABLE_UNSUPPORTED", StringComparison.Ordinal)) return "固件表版本或长度不匹配";
+        return telemetry switch
+        {
+            "SMU_UNAVAILABLE" => "固件接口不可用", "TABLE_SHORT" => "数据表长度不足",
+            "TABLE_UNAVAILABLE" => "暂时无法读取数据表", _ => Readings.Missing("Sensors")
+        };
+    }
+    private static string FrameSummary(JsonNode? node)
+    {
+        if (node is not JsonObject frame) return "按需采集关闭";
+        if (frame["Available"] is not JsonValue available || !available.TryGetValue<bool>(out bool isAvailable) || !isAvailable)
+            return FrameReason(frame["Reason"]?.ToString());
+        string samples = int.TryParse(frame["Samples"]?.ToString(), out int count) ? $"{count} 帧" : "等待样本";
+        bool shortRun = count < 100 || frame["ShortSample"]?.ToString().ToLowerInvariant() == "true";
+        bool impaired = frame["DataQualityDegraded"]?.ToString().ToLowerInvariant() == "true";
+        string quality = impaired ? " · 数据不完整" : shortRun ? " · 样本较少" : "";
+        string low = !shortRun && !impaired && TryNumber(frame["OnePercentLowFps"], out double fps)
+            ? $" · 1% low {fps:0.#} FPS" : "";
+        return samples + low + quality;
     }
 
-    private static string Compact(JsonNode? value)
+    private static string FrameTail(JsonNode? node)
     {
-        if (value is null) return "—";
-        if (value is JsonValue) return value.ToString();
-        if (value is JsonArray array) return $"{array.Count} 项";
-        return "…";
+        if (node is not JsonObject frame || frame["Available"]?.ToString().ToLowerInvariant() != "true") return "—";
+        if (!TryNumber(frame["FrameTimeMs"], out double median)) return "等待完整采样";
+        if (!TryNumber(frame["P95DisplayIntervalMs"], out double p95) || !TryNumber(frame["P99DisplayIntervalMs"], out double p99))
+            return $"中位 {median:0.0} ms";
+        return $"中位 {median:0.0} · P95 {p95:0.0} · P99 {p99:0.0} ms";
     }
 
-    private string GetBoostText()
+    private static string FrameReason(string? reason) => reason switch
     {
-        JsonNode? node = Node("Options.BoostUntilUtc");
-        if (node is null || !DateTime.TryParse(node.ToString(), out DateTime end)) return "未启用";
-        TimeSpan left = end.ToLocalTime() - DateTime.Now;
-        return left <= TimeSpan.Zero ? "已到期" : $"进行中 · 约 {Math.Ceiling(left.TotalMinutes):0} 分钟后结束";
+        null or "" => "帧时间暂不可用",
+        "按需采集关闭" or "On-demand frame capture is disabled." => "按需帧采集已关闭",
+        "No displayed frame arrived within the 2000 ms freshness window." => "最近两秒未收到显示帧",
+        var value when value.StartsWith("Frame source unavailable:", StringComparison.Ordinal) => "帧采集组件不可用",
+        var value when value.Contains("PresentMon CSV", StringComparison.Ordinal) => "帧数据格式不匹配",
+        "等待目标进程的显示帧" => "等待前台程序产生显示帧",
+        var value when value.StartsWith("帧源不可用", StringComparison.Ordinal) => "帧采集组件不可用",
+        _ => "帧时间暂不可用"
+    };
+
+    private static string FrameDecisionSummary(JsonNode? node)
+    {
+        if (node is not JsonObject decision) return "暂无帧时间控制建议";
+        string tier = decision["Suggested"]?.ToString() ?? "";
+        string reason = decision["Reason"]?.ToString() ?? "";
+        if (tier.Length == 0) return reason.Length == 0 ? "暂无帧时间控制建议" : SafeReason(reason);
+        return $"建议档位 {TierName(tier)} · {SafeReason(reason)}";
     }
 
-    private string HistorySummaryText()
+    private static string CoreProfileSummary(JsonNode? node)
     {
-        JsonNode? history = Node("History");
-        int count = history is JsonArray array ? array.Count : 0;
-        if (count == 0) return "暂无电池历史样本";
-        JsonNode? latest = (history as JsonArray)?[^1];
-        return $"{count}/60 条 · 最近 {Compact(latest?["Watts"])} W · 剩余 {Compact(latest?["RemainingWh"])} Wh";
+        if (node is not JsonObject profile || profile["Cores"] is not JsonArray cores) return "双 CCD 画像尚未完成";
+        int stable = cores.OfType<JsonObject>().Count(core => core["Stable"]?.ToString() == "true");
+        return stable == 0 ? "画像样本不足，暂不建议迁移" : $"16 核画像 · {stable} 个核心达到稳定门槛";
     }
 
-    private string HistoryRangeText()
+    private static string ServiceSummary(JsonNode? node)
     {
-        if (Node("History") is not JsonArray history || history.Count == 0) return "暂无历史区间";
-        return $"{history.Count} 个电池快照 · 首个 {Compact(history[0]?["SampledUtc"])} · 最近 {Compact(history[^1]?["SampledUtc"])}";
+        if (node is not JsonObject services || services.Count == 0) return "设备服务状态不可用";
+        int running = services.Count(pair => pair.Value?.ToString().Contains("running", StringComparison.OrdinalIgnoreCase) == true
+            || pair.Value?.ToString().Contains("运行", StringComparison.Ordinal) == true);
+        return $"{running}/{services.Count} 项运行中";
     }
 
+    private static string EfficiencySummary(JsonNode? node)
+    {
+        if (node is not JsonObject result) return "暂无能效样本";
+        if (int.TryParse(result["CompletionSamples"]?.ToString(), out int completed) && completed > 0)
+            return $"已完成 {completed} 组任务能耗记录";
+        if (int.TryParse(result["FrameSamples"]?.ToString(), out int frames) && frames > 0)
+            return $"已记录 {frames} 帧 · 任务样本仍不足";
+        return "样本不足，尚未应用学习建议";
+    }
+
+    private static string EnduranceSummary(JsonNode? node)
+    {
+        if (!Readings.BatteryMode || Node("Energy") == null || node is not JsonObject result) return Readings.Forecast;
+        string save = result["Save"]?.ToString().ToLowerInvariant() == "true" ? " · 目标节能" : "";
+        string heat = result["ThermalGuard"]?.ToString().ToLowerInvariant() == "true" ? " · 温度保护建议" : "";
+        return Readings.Forecast + save + heat;
+    }
+    private static string SafeReason(string reason) => reason switch
+    {
+        "learn-off" => "个性化学习未启用", "critical-task-hold" => "关键任务运行中，保持当前档位",
+        "low-battery-hold" => "电量较低，保持保守档位", "frame-window-gating" => "等待有效帧时间样本",
+        "insufficient-samples" => "样本不足", "disabled" => "功能未启用",
+        var text when text.StartsWith("帧时间尾部") => "帧间隔超时，建议提升一档",
+        var text when text.StartsWith("连续满足帧时间目标") => "帧间隔达标，较低档位能耗更低",
+        var text when text.StartsWith("安全边界") => "保护限制升档",
+        var text when text.StartsWith("控制条件") => "当前条件下保持档位",
+        _ when string.IsNullOrWhiteSpace(reason) => "尚无调节原因", _ => "查看采样详情"
+    };
+
+    private static bool TryNumber(JsonNode? node, out double number) =>
+        double.TryParse(node?.ToString(), System.Globalization.NumberStyles.Float,
+            System.Globalization.CultureInfo.InvariantCulture, out number) && double.IsFinite(number);
+
+    private static string GetBoostText() => Readings.Boost;
+
+    private static string HistorySummaryText()
+    {
+        var samples = Readings.History(Node("History"));
+        if (samples.Count == 0) return "暂无电池历史样本";
+        return $"{samples.Count} 次采样 · {samples.Count(s => s.Watts.HasValue)} 次有效放电";
+    }
+
+    private static string HistoryRangeText()
+    {
+        var history = Readings.History(Node("History"));
+        if (history.Count == 0) return "暂无电池历史样本";
+        return $"{history[0].Time.ToLocalTime():MM-dd HH:mm:ss}  至  {history[^1].Time.ToLocalTime():MM-dd HH:mm:ss}";
+    }
     private static string CountArrayOrObject(JsonNode? node) => node switch
     {
         JsonArray array => array.Count + " 个",
@@ -1066,7 +1618,7 @@ internal sealed class CenterForm : Form
     private static decimal Clamp(int value, int minimum, int maximum) => Math.Clamp(value, minimum, maximum);
     private static string TierName(string tier) => tier switch
     {
-        "Idle" => "空闲", "Light" => "轻载", "Work" => "办公", "Compute" => "计算", "Graphics" => "图形", _ => tier
+        "Fixed" or "Idle" or "Light" or "Work" or "Compute" or "Graphics" or "0" or "1" or "2" or "3" or "4" or "5" => Readings.Tier(tier), _ => tier
     };
     private static string SourceLabel(string source) => source switch { "AC" => "交流", "PD" => "USB-C PD", _ => "电池" };
     private static string LidLabel(string lid) => lid == "Open" ? "开盖" : "合盖";
@@ -1075,133 +1627,48 @@ internal sealed class CenterForm : Form
 
     private void RefreshCoreGrid()
     {
-        if (_coreGrid.Columns.Count == 0)
+        bool initializing = _coreGrid.Columns.Count == 0;
+        if (initializing)
         {
+            _coreGrid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.None;
             _coreGrid.Columns.Add("Core", "核心");
-            _coreGrid.Columns.Add("Co", "CO 偏移");
+            _coreGrid.Columns.Add("Co", "CO 请求");
             _coreGrid.Columns.Add("Cc6", "CC6 驻留");
             _coreGrid.Columns.Add("Power", "核心功率");
             _coreGrid.Columns.Add("Profile", "画像状态");
+            foreach (DataGridViewColumn column in _coreGrid.Columns) column.SortMode = DataGridViewColumnSortMode.NotSortable;
         }
         int first = Math.Max(0, _coreGrid.FirstDisplayedScrollingRowIndex);
-        _coreGrid.Rows.Clear();
+        int previous = _coreGrid.CurrentRow?.Index ?? -1;
         JsonArray? offsets = Node("AppliedCoreOffsets") as JsonArray;
         JsonArray? cc6 = Node("Sensors.CoreCc6") as JsonArray;
         JsonArray? power = Node("Sensors.CorePower") as JsonArray;
         JsonArray? scores = Node("Diagnostics.CoreProfile.Cores") as JsonArray;
-        int count = Math.Max(offsets?.Count ?? 0, Math.Max(cc6?.Count ?? 0, power?.Count ?? 0));
-        for (int i = 0; i < count; i++)
+        int count = Math.Min(16, Math.Max(offsets?.Count ?? 0, Math.Max(cc6?.Count ?? 0, power?.Count ?? 0)));
+        int size = Math.Max(1, count);
+        if (_coreGrid.RowCount != size) _coreGrid.RowCount = size;
+        for (int i = 0; i < size; i++)
         {
-            string score = scores is not null && i < scores.Count ? $"CCD{scores[i]?["Ccd"]} · {(scores[i]?["Stable"]?.GetValue<bool>() == true ? "候选" : "排除")}" : "—";
-            _coreGrid.Rows.Add($"C{i:00}", ValueAt(offsets, i, "未知"), ValueAt(cc6, i, "未知") + "%", ValueAt(power, i, "未知") + " W", score);
+            JsonObject? score = scores?.OfType<JsonObject>().FirstOrDefault(core => Readings.Number(core["Core"]) == i);
+            string profile = score == null ? "—" : $"CCD{score["Ccd"]} · {(score["Stable"]?.ToString() == "true" ? "候选" : "排除")}";
+            string Format(JsonArray? data, string format, string suffix = "") => data != null && i < data.Count && Readings.Number(data[i]) is double n
+                ? n.ToString(format) + suffix : "—";
+            var row = new[] { count == 0 ? "—" : $"C{i:00}", Format(offsets, "0"), Format(cc6, "0.0", "%"), Format(power, "0.000", " W"), profile };
+            for (int col = 0; col < row.Length; col++)
+                if (!Equals(_coreGrid[col, i].Value, row[col])) _coreGrid[col, i].Value = row[col];
         }
-        if (first > 0 && first < count) _coreGrid.FirstDisplayedScrollingRowIndex = first;
-        if (count == 0) _coreGrid.Rows.Add("—", "CO 未提供", "CC6 未提供", "功率未提供", "等待传感器");
+        if (initializing) _coreGrid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.AllCells;
+        int height = _coreGrid.Rows.Cast<DataGridViewRow>().Sum(row => Math.Max(row.Height, UiScale.Units(this, 28)))
+            + _coreGrid.ColumnHeadersHeight + UiScale.Units(this, 8);
+        if (_coreGrid.Parent is Panel host && height > 0 && host.Height != height)
+        {
+            host.MinimumSize = new Size(0, height);
+            host.MaximumSize = new Size(host.MaximumSize.Width, height);
+            host.Height = height;
+        }
+        if (previous >= 0 && previous < count && _coreGrid.CurrentRow?.Index != previous) _coreGrid.CurrentCell = _coreGrid[0, previous];
+        if (first > 0 && first < count && _coreGrid.FirstDisplayedScrollingRowIndex != first)
+            _coreGrid.FirstDisplayedScrollingRowIndex = first;
     }
 
-    private static string ValueAt(JsonArray? values, int index, string fallback) =>
-        values is not null && index >= 0 && index < values.Count && values[index] is not null ? values[index]!.ToString() : fallback;
-
-    internal static string SummarizeForWidget(JsonNode? node) =>
-        node is JsonArray history && history.Count > 0 ? $"{history.Count}/60 条电池快照" : "暂无电池历史";
-
-    private sealed class OrbitSymbolButton : ActionButton
-    {
-        private readonly OrbitGlyph _glyph;
-        internal bool Selected { get; set; }
-        internal OrbitSymbolButton(OrbitGlyph glyph, string label)
-        {
-            _glyph = glyph;
-            AccessibleName = label;
-            TabStop = true;
-            BackColor = Color.Black;
-            FlatAppearance.MouseOverBackColor = Eclipse.Hover;
-            FlatAppearance.MouseDownBackColor = Eclipse.Line;
-        }
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            base.OnPaint(e);
-            float side = Math.Min(LogicalToDeviceUnits(24), Math.Min(ClientSize.Width, ClientSize.Height) * .46f);
-            var bounds = new RectangleF((ClientSize.Width - side) / 2f, (ClientSize.Height - side) / 2f, side, side);
-            OrbitArt.Draw(e.Graphics, _glyph, bounds, Selected ? Style.Fg : Style.Dim);
-            if (Selected) OrbitArt.Dot(e.Graphics, new PointF(ClientSize.Width / 2f, ClientSize.Height - LogicalToDeviceUnits(5)), LogicalToDeviceUnits(2), Style.Fg);
-        }
-    }
-
-    private sealed class OrbitDiscView : Control
-    {
-        private Func<float?> _battery = () => null;
-        private Func<float?> _watts = () => null;
-        internal OrbitDiscView() { DoubleBuffered = true; BackColor = Color.Black; TabStop = true; }
-        internal void SetReadings(Func<float?> battery, Func<float?> watts) { _battery = battery; _watts = watts; }
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            base.OnPaint(e);
-            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            float side = Math.Min(ClientSize.Width, ClientSize.Height) - LogicalToDeviceUnits(10);
-            var bounds = new RectangleF((ClientSize.Width - side) / 2f, (ClientSize.Height - side) / 2f, side, side);
-            OrbitArt.Disc(e.Graphics, bounds, _battery(), _watts());
-            if (Focused && ShowFocusCues) OrbitArt.FocusArc(e.Graphics, RectangleF.Inflate(bounds, LogicalToDeviceUnits(6), LogicalToDeviceUnits(6)), Style.Fg);
-        }
-        protected override void OnKeyDown(KeyEventArgs e)
-        {
-            base.OnKeyDown(e);
-            if (e.KeyCode is Keys.Enter or Keys.Space) { OnClick(EventArgs.Empty); e.Handled = true; }
-        }
-        protected override void OnEnter(EventArgs e) { base.OnEnter(e); Invalidate(); }
-        protected override void OnLeave(EventArgs e) { base.OnLeave(e); Invalidate(); }
-    }
-
-    private sealed class HistoryGraph : Control
-    {
-        private readonly List<double> _values = new();
-        public HistoryGraph()
-        {
-            DoubleBuffered = true;
-            BackColor = Style.Card;
-            ForeColor = Style.Dim;
-            MinimumSize = new Size(0, 176);
-        }
-
-        public void SetHistory(JsonNode? history)
-        {
-            _values.Clear();
-            if (history is JsonArray array)
-                foreach (JsonNode? sample in array)
-                    if (double.TryParse(sample?["Watts"]?.ToString(), System.Globalization.NumberStyles.Float,
-                        System.Globalization.CultureInfo.InvariantCulture, out double watts) && double.IsFinite(watts) && watts >= 0)
-                        _values.Add(watts);
-            Invalidate();
-        }
-
-        protected override void OnPaint(PaintEventArgs e)
-        {
-            base.OnPaint(e);
-            e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-            int gutter = TextRenderer.MeasureText("999.9 W", Font).Width;
-            int spacing = Font.Height;
-            Rectangle plot = new(gutter, spacing, Math.Max(1, Width - gutter - spacing), Math.Max(1, Height - 3 * spacing));
-            using var gridPen = new Pen(Eclipse.Line);
-            using var textBrush = new SolidBrush(Style.Dim);
-            for (int i = 0; i <= 3; i++)
-            {
-                int y = plot.Top + i * plot.Height / 3;
-                e.Graphics.DrawLine(gridPen, plot.Left, y, plot.Right, y);
-            }
-            if (_values.Count < 2)
-            {
-                e.Graphics.DrawString("等待有效的整机电池放电历史", Font, textBrush, plot.Left + 8, plot.Top + plot.Height / 2 - Font.Height / 2);
-                return;
-            }
-            double maximum = Math.Max(1, _values.Max() * 1.15);
-            PointF[] points = _values.Select((value, index) => new PointF(
-                plot.Left + index * plot.Width / (float)(_values.Count - 1),
-                plot.Bottom - (float)(value / maximum * plot.Height))).ToArray();
-            using var linePen = new Pen(Style.Fg, 2.4F);
-            e.Graphics.DrawLines(linePen, points);
-            e.Graphics.DrawString($"{maximum:0.#} W", Font, textBrush, 6, plot.Top - 2);
-            e.Graphics.DrawString($"0 W", Font, textBrush, 6, plot.Bottom - Font.Height);
-            e.Graphics.DrawString($"{_values.Count} 个时间顺序样本", Font, textBrush, plot.Left, plot.Bottom + 7);
-        }
-    }
 }

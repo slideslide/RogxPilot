@@ -8,7 +8,8 @@ internal sealed record EnduranceResult(
     double? MinutesLeft, int? ChargeLimit, bool Save, bool ThermalGuard, string Reason,
     double? DischargeWatts = null, double? TemperatureTrendCPerMinute = null,
     double? NoiseProxy = null, double? PdRatedWatts = null,
-    double? BatteryChargeWatts = null, double? PdHeadroomWatts = null);
+    double? BatteryChargeWatts = null, double? PdHeadroomWatts = null,
+    int EnergySamples = 0, int TemperatureSamples = 0);
 
 /// <summary>Read-only endurance, charge-target and thermal policy.</summary>
 internal sealed class Endurance
@@ -18,48 +19,45 @@ internal sealed class Endurance
     private readonly Queue<(long At, double Value)> _discharge = new();
     private readonly Queue<(long At, double Value)> _temperatures = new();
     private long _lastNowMs = long.MinValue;
+    private long? _energyAt, _temperatureAt;
+    private (bool Online, bool Pd)? _source;
+
+    public void Reset()
+    {
+        _discharge.Clear();
+        _temperatures.Clear();
+        _energyAt = _temperatureAt = null;
+        _source = null;
+    }
 
     public EnduranceResult Update(PowerSample s, int targetMinutes, int? manualChargeLimit,
         bool home, bool tablet, double? chargeWatts, double? adapterWatts)
     {
-        if (s.NowMs < _lastNowMs)
-        {
-            _discharge.Clear();
-            _temperatures.Clear();
-        }
+        if (s.NowMs < _lastNowMs || _source != (s.Online, s.Pd)) Reset();
         _lastNowMs = s.NowMs;
-        if (s.Online) _discharge.Clear();
-        Trim(_discharge, s.NowMs);
-        Trim(_temperatures, s.NowMs);
-
-        if (!s.Online && IsFinitePositive(s.Watts))
-        {
-            _discharge.Enqueue((s.NowMs, s.Watts!.Value));
-            Trim(_discharge, s.NowMs);
-        }
-        if (IsFinite(s.Temp) && s.Temp is >= 0 and <= 120)
-        {
-            _temperatures.Enqueue((s.NowMs, s.Temp!.Value));
-            Trim(_temperatures, s.NowMs);
-        }
-
-        double? dischargeWatts = _discharge.Count >= 3 && s.NowMs - _discharge.Peek().At >= 15000
-            ? Median(_discharge.Select(point => point.Value)) : null;
+        _source = (s.Online, s.Pd);
+        long energyAt = s.EnergySampleMs ?? s.NowMs;
+        long tempAt = s.SensorSampleMs ?? s.NowMs;
+        bool freshEnergy = Current(energyAt, s.NowMs, _energyAt) && !s.Online && IsFinitePositive(s.Watts);
+        bool freshTemp = Current(tempAt, s.NowMs, _temperatureAt) && IsFinite(s.Temp) && s.Temp is >= 0 and <= 125;
+        Add(_discharge, ref _energyAt, s.NowMs, energyAt, freshEnergy ? s.Watts : null, s.EnergySampleMs.HasValue);
+        Add(_temperatures, ref _temperatureAt, s.NowMs, tempAt, freshTemp ? s.Temp : null, s.SensorSampleMs.HasValue);
+        bool established = freshEnergy && _discharge.Count >= 3 && _energyAt - _discharge.Peek().At >= 15000;
+        double? dischargeWatts = established ? Median(_discharge.Select(point => point.Value)) : null;
         double? minutesLeft = IsFinitePositive(s.RemainingWh) && IsFinitePositive(dischargeWatts)
             ? 60 * s.RemainingWh!.Value / dischargeWatts!.Value : null;
         if (minutesLeft.HasValue && (minutesLeft.Value <= 0 || minutesLeft.Value >= 100000)) minutesLeft = null;
 
-        double? trend = TemperatureTrendPerMinute();
+        double? trend = freshTemp ? TemperatureTrendPerMinute() : null;
         double hotThreshold = tablet ? 84 : 88;
-        bool thermalGuard = (IsFinite(s.Temp) && s.Temp.GetValueOrDefault() >= 95)
-            || (IsFinite(s.Temp) && s.Temp.GetValueOrDefault() >= hotThreshold && trend is >= 1.5)
-            || (IsFinite(s.Temp) && s.Temp.GetValueOrDefault() >= 80 && trend is >= 4.0);
+        bool thermalGuard = freshTemp && (s.Temp >= 95 || s.Temp >= hotThreshold && trend >= 1.5 ||
+            s.Temp >= 80 && trend >= 4.0);
 
         int? chargeLimit = !s.Owned ? null
             : manualChargeLimit is int requested
                 ? Math.Clamp(requested, 50, 100)
                 : s.Online ? (home ? 80 : 100) : null;
-        double? noiseProxy = NoiseProxy(s, tablet, dischargeWatts);
+        double? noiseProxy = freshTemp ? NoiseProxy(s, tablet, dischargeWatts) : null;
         double? pdRated = IsFinitePositive(adapterWatts) ? adapterWatts : null;
         double? batteryCharge = IsFinitePositive(chargeWatts) && s.Online ? chargeWatts : null;
         double? targetWatts = !s.Online && targetMinutes > 0 && IsFinitePositive(s.RemainingWh)
@@ -70,7 +68,7 @@ internal sealed class Endurance
         string reason = BuildReason(s, dischargeWatts, minutesLeft, targetWatts,
             thermalGuard, chargeLimit, pdRated, batteryCharge);
         return new EnduranceResult(minutesLeft, chargeLimit, save, thermalGuard, reason,
-            dischargeWatts, trend, noiseProxy, pdRated, batteryCharge, null);
+            dischargeWatts, trend, noiseProxy, pdRated, batteryCharge, null, _discharge.Count, _temperatures.Count);
     }
 
     private double? TemperatureTrendPerMinute()
@@ -117,8 +115,19 @@ internal sealed class Endurance
         return string.Join("；", reasons);
     }
 
-    private void Trim(Queue<(long At, double Value)> queue, long now)
+    private static bool Current(long stamp, long now, long? previous) =>
+        stamp >= 0 && stamp <= now && now - stamp <= 18000 && (!previous.HasValue || stamp >= previous.Value);
+
+    private static void Add(Queue<(long At, double Value)> queue, ref long? last, long now,
+        long stamp, double? value, bool hasSourceTime)
     {
+        // Legacy callers without a source clock explicitly supply one new sample per call.
+        if (hasSourceTime && now - last > 25000) queue.Clear();
+        if (value.HasValue && (last == null || stamp > last))
+        {
+            queue.Enqueue((stamp, value.Value));
+            last = stamp;
+        }
         while (queue.Count > WindowCapacity || (queue.Count > 0 && now - queue.Peek().At > WindowAgeMs))
             queue.Dequeue();
     }

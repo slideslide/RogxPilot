@@ -3,16 +3,18 @@
     <OutputType>WinExe</OutputType>
     <TargetFramework>net7.0-windows</TargetFramework>
     <UseWindowsForms>true</UseWindowsForms>
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <RollForward>Major</RollForward>
     <EnableWindowsTargeting>true</EnableWindowsTargeting>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
     <AssemblyName>Pilot</AssemblyName>
+    <Version>3.0.1</Version>
     <RootNamespace>RogxPowerDaemon</RootNamespace>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>false</SelfContained>
   </PropertyGroup>
   <ItemGroup>
-    <EmbeddedResource Include="design/*.png" />
+    <Compile Include="../src/PilotOptions.cs" Link="PilotOptions.cs" />
   </ItemGroup>
 </Project>

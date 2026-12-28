@@ -4,8 +4,8 @@ namespace RogxPowerDaemon;
 
 internal static class Eclipse
 {
-    internal static readonly Color Surface = Color.FromArgb(28, 29, 33);
-    internal static readonly Color Hover = Color.FromArgb(45, 46, 52);
+    internal static readonly Color Surface = Color.FromArgb(18, 20, 24);
+    internal static readonly Color Hover = Color.FromArgb(32, 36, 42);
     internal static readonly Color Line = Color.FromArgb(38, 39, 44);
 
     [DllImport("dwmapi.dll")]
@@ -46,29 +46,46 @@ internal static class Eclipse
         button.UseVisualStyleBackColor = false;
     }
 
-    internal static void Select(ButtonBase button, bool active)
+    internal static ContextMenuStrip Menu()
     {
-        if (button.BackColor == (active ? Style.Fg : Surface)) return;
-        button.BackColor = active ? Style.Fg : Surface;
-        button.ForeColor = active ? Color.Black : Style.Fg;
-        button.FlatAppearance.MouseOverBackColor = active ? Color.White : Hover;
-        button.FlatAppearance.MouseDownBackColor = active ? Color.Gainsboro : Line;
+        var menu = new ContextMenuStrip { BackColor = Style.Card, ForeColor = Style.Fg, Renderer = new MenuRenderer() };
+        menu.Opening += (_, _) => LayoutMenu(menu);
+        return menu;
     }
 
-    internal static ContextMenuStrip Menu() => new()
+    internal static void LayoutMenu(ToolStripDropDown menu)
     {
-        BackColor = Style.Card, ForeColor = Style.Fg, Renderer = new MenuRenderer(),
-        Padding = new Padding(4, 6, 4, 6)
-    };
-
+        int U(int dip) => UiScale.Units(menu, dip);
+        menu.SuspendLayout();
+        try
+        {
+            menu.Padding = new Padding(0, U(6), 0, U(6));
+            menu.ImageScalingSize = new Size(U(19), U(19));
+            foreach (ToolStripMenuItem entry in menu.Items.OfType<ToolStripMenuItem>())
+            {
+                entry.Padding = Padding.Empty;
+                int height = entry.GetPreferredSize(Size.Empty).Height;
+                int vertical = Math.Max(0, U(44) - height);
+                entry.Padding = new Padding(0, vertical / 2, 0, vertical - vertical / 2);
+                if (!entry.HasDropDownItems) continue;
+                var child = entry.DropDown;
+                child.BackColor = Style.Card;
+                child.ForeColor = Style.Fg;
+                child.Renderer = menu.Renderer;
+                LayoutMenu(child);
+            }
+        }
+        finally { menu.ResumeLayout(); }
+    }
     private sealed class MenuRenderer : ToolStripProfessionalRenderer
     {
         public MenuRenderer() : base(new MenuColors()) { RoundedEdges = false; }
 
         protected override void OnRenderItemText(ToolStripItemTextRenderEventArgs e)
         {
-            e.TextColor = e.Item.Enabled ? Style.Fg : Style.Dim;
-            base.OnRenderItemText(e);
+            var bounds = new Rectangle(e.TextRectangle.Left, 0, e.TextRectangle.Width, e.Item.Height);
+            TextRenderer.DrawText(e.Graphics, e.Text, e.TextFont, bounds, e.Item.Enabled ? Style.Fg : Style.Dim,
+                TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix);
         }
 
         protected override void OnRenderArrow(ToolStripArrowRenderEventArgs e)
@@ -77,11 +94,17 @@ internal static class Eclipse
             base.OnRenderArrow(e);
         }
 
+        protected override void OnRenderItemImage(ToolStripItemImageRenderEventArgs e)
+        {
+            if (e.Item is not ToolStripMenuItem { Checked: true }) base.OnRenderItemImage(e);
+        }
+
         protected override void OnRenderItemCheck(ToolStripItemImageRenderEventArgs e)
         {
             using var brush = new SolidBrush(Style.Fg);
             var rect = e.ImageRectangle;
-            e.Graphics.FillEllipse(brush, rect.Left + rect.Width / 3, rect.Top + rect.Height / 3, rect.Width / 3, rect.Height / 3);
+            e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            e.Graphics.FillEllipse(brush, rect.Left + rect.Width / 3f, rect.Top + rect.Height / 3f, rect.Width / 3f, rect.Height / 3f);
         }
     }
 
@@ -101,93 +124,18 @@ internal static class Eclipse
     }
 }
 
-internal sealed class PilotHeader : Panel
+internal sealed class NavButton : OrbitButton
 {
-    private readonly Bitmap _moon;
-
-    public PilotHeader()
+    public NavButton(string title, OrbitGlyph glyph) : base(glyph, title)
     {
-        DoubleBuffered = true;
-        BackColor = Color.Black;
-        using var stream = typeof(PilotHeader).Assembly.GetManifestResourceStream("RogxPowerDaemon.design.eclipse.png");
-        using var full = new Bitmap(stream!);
-        // Reuse just the artwork at the approved intensity, excluding the mock controls.
-        _moon = full.Clone(new Rectangle(340, 65, 390, 298), full.PixelFormat);
-    }
-
-    protected override void OnPaintBackground(PaintEventArgs e)
-    {
-        base.OnPaintBackground(e);
-        int width = Height * 5 / 4;
-        e.Graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-        e.Graphics.DrawImage(_moon, new Rectangle((Width - width) / 2, Height / 40, width, width * _moon.Height / _moon.Width));
-    }
-
-    protected override void Dispose(bool disposing)
-    {
-        if (disposing) _moon.Dispose();
-        base.Dispose(disposing);
-    }
-}
-
-internal sealed class NavButton : Button
-{
-    private bool _active;
-    private readonly OrbitGlyph _glyph;
-    private readonly ToolTip _tip = new();
-
-    public NavButton(string title) : this(title, title switch
-    {
-        "快捷控制" or "运行控制" => OrbitGlyph.Sliders,
-        "概览" => OrbitGlyph.Home,
-        "场景配置" => OrbitGlyph.Grid,
-        "应用策略" => OrbitGlyph.Apps,
-        "历史与诊断" => OrbitGlyph.History,
-        _ => OrbitGlyph.Info
-    }) { }
-
-    public NavButton(string title, OrbitGlyph glyph)
-    {
-        Text = "";
-        AccessibleName = title;
-        AccessibleDescription = "页面导航";
-        _glyph = glyph;
-        _tip.SetToolTip(this, title);
-        Size = new Size(52, 52);
-        Margin = new Padding(3, 1, 3, 1);
-        Eclipse.ButtonStyle(this);
-        BackColor = Style.Bg;
-        FlatAppearance.MouseOverBackColor = Style.Bg;
-        ForeColor = Style.Dim;
         AccessibleRole = AccessibleRole.PageTab;
     }
-
-    internal void SetActive(bool selected)
-    {
-        _active = selected;
-        ForeColor = selected ? Style.Fg : Style.Dim;
-        AccessibleDescription = selected ? "当前页面" : null;
-        Invalidate();
-    }
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        e.Graphics.Clear(Parent?.BackColor ?? Style.Bg);
-        var bounds = new RectangleF(5, 5, Width - 10, Height - 10);
-        if (_active || ClientRectangle.Contains(PointToClient(MousePosition)))
-        {
-            using var halo = new SolidBrush(Color.FromArgb(_active ? 25 : 13, Style.Fg));
-            e.Graphics.FillEllipse(halo, bounds);
-        }
-        OrbitArt.Draw(e.Graphics, _glyph, RectangleF.Inflate(bounds, -10, -10), _active || Focused ? Style.Fg : Style.Dim);
-        if (_active) OrbitArt.Dot(e.Graphics, new PointF(Width / 2f, Height - 4f), Math.Max(1.5f, LogicalToDeviceUnits(1)), Style.Fg);
-        if (Focused && ShowFocusCues) OrbitArt.FocusArc(e.Graphics, bounds, Style.Fg);
-    }
+    internal void SetActive(bool selected) => Selected = selected;
 }
-
-
 internal class ActionButton : Button
 {
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    internal bool Plain { get; set; }
     private bool _hovered;
     private bool _pressed;
 
@@ -208,7 +156,7 @@ internal class ActionButton : Button
         g.Clear(Parent?.BackColor ?? Style.Card);
         var color = _pressed && _hovered ? FlatAppearance.MouseDownBackColor
             : _hovered ? FlatAppearance.MouseOverBackColor : BackColor;
-        int diameter = Math.Min(Math.Min(Height, Width), LogicalToDeviceUnits(14));
+        int diameter = Math.Min(Math.Min(Height, Width), UiScale.Units(this, 24));
         if (diameter < 1) return;
         using var shape = new System.Drawing.Drawing2D.GraphicsPath();
         shape.AddArc(0, 0, diameter, diameter, 180, 90);
@@ -218,10 +166,40 @@ internal class ActionButton : Button
         shape.CloseFigure();
         g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
         using var brush = new SolidBrush(color);
-        g.FillPath(brush, shape);
+        if (!Plain || _hovered || _pressed) g.FillPath(brush, shape);
         TextRenderer.DrawText(g, Text, Font, ClientRectangle, Enabled ? ForeColor : Style.Dim,
             TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis);
-        if (Focused && ShowFocusCues) OrbitArt.FocusArc(g, ClientRectangle, ForeColor);
+        if (Focused && ShowFocusCues)
+        {
+            int width = Math.Min(Width, Height);
+            OrbitArt.FocusArc(g, new Rectangle((Width - width) / 2, 0, width, Height), ForeColor);
+        }
+    }
+}
+
+internal sealed class QuietSwitch : CheckBox
+{
+    internal QuietSwitch()
+    {
+        DoubleBuffered = true;
+        AutoCheck = false;
+        Size = new Size(56, 44);
+        AutoSize = false;
+        AccessibleRole = AccessibleRole.CheckButton;
+        Cursor = Cursors.Hand;
+        BackColor = Style.Bg;
+    }
+    protected override void OnPaint(PaintEventArgs e)
+    {
+        var g = e.Graphics;
+        g.Clear(Parent?.BackColor ?? Style.Card);
+        g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+        float u = Height / 44f, x = Width / 2f, y = Height / 2f;
+        var fill = !Enabled ? Eclipse.Line : Checked ? Color.FromArgb(172, 203, 236) : Color.FromArgb(58, 62, 72);
+        using var bar = new Pen(fill, 21 * u) { StartCap = System.Drawing.Drawing2D.LineCap.Round, EndCap = System.Drawing.Drawing2D.LineCap.Round };
+        g.DrawLine(bar, x - 9 * u, y, x + 9 * u, y);
+        OrbitArt.Dot(g, new PointF(x + (Checked ? 9 : -9) * u, y), 7.5f * u, Checked ? Style.Card : Style.Fg);
+        if (Focused && ShowFocusCues) OrbitArt.FocusArc(g, ClientRectangle, Style.Fg);
     }
 }
 
@@ -229,11 +207,12 @@ internal class ActionButton : Button
 internal sealed class NumberField : Panel
 {
     private readonly NumericUpDown _editor;
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
     internal decimal Value { get => _editor.Value; set => _editor.Value = value; }
 
     internal NumberField(int min, int max, int step, int value)
     {
-        BackColor = Eclipse.Surface;
+        BackColor = Style.Bg;
         Size = new Size(152, 44);
         _editor = new NumericUpDown
         {
@@ -241,8 +220,8 @@ internal sealed class NumberField : Panel
             BorderStyle = BorderStyle.None, BackColor = BackColor, ForeColor = Style.Fg,
             TextAlign = HorizontalAlignment.Center
         };
-        var down = new ActionButton { Dock = DockStyle.Left, Width = 44, Text = "−", AccessibleName = "减少" };
-        var up = new ActionButton { Dock = DockStyle.Right, Width = 44, Text = "+", AccessibleName = "增加" };
+        var down = new ActionButton { Plain = true, Dock = DockStyle.Left, Width = 44, Text = "−", AccessibleName = "减少" };
+        var up = new ActionButton { Plain = true, Dock = DockStyle.Right, Width = 44, Text = "+", AccessibleName = "增加" };
         var field = new Panel { Dock = DockStyle.Fill };
         field.Controls.Add(_editor);
         field.Layout += (_, _) =>

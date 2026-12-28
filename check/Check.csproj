@@ -12,6 +12,7 @@
   <ItemGroup>
     <Compile Include="../src/*.cs" Exclude="../src/Program.cs;../src/ServiceHost.cs" />
     <Compile Include="../modules/Efficiency.cs;../modules/Endurance.cs" />
+    <Compile Include="../Pilot/SnapshotFreshness.cs" />
     <PackageReference Include="System.Management" Version="7.0.0" />
   </ItemGroup>
 </Project>

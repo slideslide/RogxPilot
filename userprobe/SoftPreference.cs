@@ -43,9 +43,20 @@ internal sealed class SoftPreference : IDisposable
                     {
                         bool sameThread = tracked.ProcessId == foregroundPid && tracked.ProcessStart == processStart &&
                             tracked.ThreadStart == thread.StartTime.ToFileTimeUtc();
-                        if (sameThread && IsStillOurs(tid, tracked.SetGroup, tracked.SetNumber)) continue;
-                        _tracked.Remove(tid);
-                        if (sameThread) continue;
+                        if (sameThread)
+                        {
+                            if (tracked.Yielded) continue;
+                            if (!IsStillOurs(tid, tracked.SetGroup, tracked.SetNumber))
+                            {
+                                // An explicit change by the application wins until it loses eligibility.
+                                _tracked[tid] = tracked with { Yielded = true };
+                                continue;
+                            }
+                            if (tracked.SetNumber / 16 == preferredCcd.Value) continue;
+                            RestoreOne(tid);
+                            if (_tracked.ContainsKey(tid)) continue;
+                        }
+                        else _tracked.Remove(tid);
                     }
                     TrySet(foregroundPid, processStart, thread, preferredCcd.Value);
                 }
@@ -82,19 +93,27 @@ internal sealed class SoftPreference : IDisposable
 
     private void RestoreOne(int tid)
     {
-        if (!_tracked.Remove(tid, out ThreadPreference tracked)) return;
+        if (!_tracked.TryGetValue(tid, out ThreadPreference tracked)) return;
+        if (tracked.Yielded) { _tracked.Remove(tid); return; }
         try
         {
             using SafeThreadHandle handle = OpenThread(ThreadQueryLimitedInformation | ThreadSetInformation, false, tid);
             if (handle.IsInvalid || !HasThreadStartTime(handle, tracked.ThreadStart) ||
-                !IsStillOurs(handle, tracked.SetGroup, tracked.SetNumber)) return;
+                !IsStillOurs(handle, tracked.SetGroup, tracked.SetNumber))
+            {
+                _tracked.Remove(tid);
+                return;
+            }
             using Process process = Process.GetProcessById(tracked.ProcessId);
-            if (process.StartTime.ToFileTimeUtc() != tracked.ProcessStart) return;
+            if (process.StartTime.ToFileTimeUtc() != tracked.ProcessStart) { _tracked.Remove(tid); return; }
             var original = new ProcessorNumber { Group = tracked.OriginalGroup, Number = tracked.OriginalNumber };
-            if (SetThreadIdealProcessorEx(handle, ref original, out _))
-                _report($"Soft preference restored PID={tracked.ProcessId} TID={tid}");
+            if (!SetThreadIdealProcessorEx(handle, ref original, out _)) return;
+            _tracked.Remove(tid);
+            _report($"Soft preference restored PID={tracked.ProcessId} TID={tid}");
         }
-        catch { }
+        catch (ArgumentException) { _tracked.Remove(tid); }
+        catch (InvalidOperationException) { _tracked.Remove(tid); }
+        catch (System.ComponentModel.Win32Exception) { }
     }
 
     private static bool IsStillOurs(int tid, ushort group, byte number)
@@ -132,8 +151,8 @@ internal sealed class SoftPreference : IDisposable
             try
             {
                 using var identity = new WindowsIdentity(token);
-                var current = WindowsIdentity.GetCurrent().User;
-                return current is not null && identity.User?.Equals(current) == true;
+                using var current = WindowsIdentity.GetCurrent();
+                return current.User is not null && identity.User?.Equals(current.User) == true;
             }
             finally { CloseHandle(token); }
         }
@@ -143,7 +162,7 @@ internal sealed class SoftPreference : IDisposable
     public void Dispose() => RestoreAll();
 
     private readonly record struct ThreadPreference(int ProcessId, long ProcessStart, long ThreadStart,
-        ushort OriginalGroup, byte OriginalNumber, ushort SetGroup, byte SetNumber);
+        ushort OriginalGroup, byte OriginalNumber, ushort SetGroup, byte SetNumber, bool Yielded = false);
     [StructLayout(LayoutKind.Sequential)] private struct ProcessorNumber { public ushort Group; public byte Number; public byte Reserved; }
     [StructLayout(LayoutKind.Sequential)] private struct FileTime { public uint Low, High; }
     [DllImport("kernel32.dll", SetLastError = true)] private static extern SafeProcessHandle OpenProcess(int access, bool inherit, int pid);

@@ -8,6 +8,120 @@ void Assert(bool value, string name)
     if (!value) throw new InvalidOperationException(name);
     checks++;
 }
+// Each replay owns a temporary file, including the legacy configuration and broken input cases.
+var cfgPath = Path.Combine(Path.GetTempPath(), $"pilot-cfg-{Guid.NewGuid():N}.json");
+try
+{
+    try { DaemonConfig.Load(cfgPath); }
+    catch (FileNotFoundException) { Assert(!File.Exists(cfgPath), "read-only config lookup"); }
+    var legacy = DaemonConfig.LoadOrCreate(cfgPath);
+    Assert(legacy.Scenarios.Count == 12, "twelve default scenarios");
+    var summaries = SceneSummary.From(legacy);
+    Assert(summaries.Count == 12 && summaries.Values.Count(s => s.Dynamic) == 2 &&
+        summaries["Home_AC_Open"].SplW == legacy.Scenarios["Home_AC_Open"].SplW &&
+        summaries["Home_BAT_Open"] is { Dynamic: true, SplW: null, Epp: null }, "scene previews distinguish fixed and dynamic limits");
+    legacy.AdaptiveBattery = false;
+    Assert(!SceneSummary.From(legacy).Values.Any(s => s.Dynamic), "fixed policy has no dynamic targets");
+    foreach (string key in legacy.Scenarios.Keys.Where(k => k.Contains("_PD_")).ToArray()) legacy.Scenarios.Remove(key);
+    File.WriteAllText(cfgPath, System.Text.Json.JsonSerializer.Serialize(legacy));
+    Assert(DaemonConfig.Load(cfgPath).Scenarios.Count == 8, "legacy profiles can use AC fallback");
+    var fallback = SceneSummary.From(legacy);
+    Assert(fallback.Count == 12 && fallback["Home_PD_Closed"].Fallback &&
+        fallback["Home_PD_Closed"].SpptW == fallback["Home_AC_Closed"].SpptW, "preview matches legacy PD fallback");
+    legacy.Scenarios["Home_AC_Open"].SplW = 200;
+    foreach (string bad in new[] { "", "null", "{", "{\"Scenarios\":{}}", System.Text.Json.JsonSerializer.Serialize(legacy) })
+    {
+        File.WriteAllText(cfgPath, bad);
+        bool rejected = false;
+        try { DaemonConfig.LoadOrCreate(cfgPath); }
+        catch (Exception ex) when (ex is InvalidDataException or System.Text.Json.JsonException) { rejected = true; }
+        Assert(rejected && File.ReadAllText(cfgPath) == bad, "preserve invalid configuration");
+    }
+}
+finally { File.Delete(cfgPath); }
+Assert(!DaemonEngine.InputsConfirmed(false, true, 1, 77), "cannot apply before first lid event");
+Assert(!DaemonEngine.InputsConfirmed(true, null, 1, 77), "no power source");
+Assert(!DaemonEngine.InputsConfirmed(true, true, null, 77) && !DaemonEngine.InputsConfirmed(true, true, 0, 77), "unknown charger");
+Assert(DaemonEngine.InputsConfirmed(true, true, 1, 77) && DaemonEngine.InputsConfirmed(true, true, 2, 77), "AC and PD");
+Assert(DaemonEngine.InputsConfirmed(true, false, null, 0) && !DaemonEngine.InputsConfirmed(true, false, 1, 255), "battery boundaries");
+var freshnessNow = DateTimeOffset.Parse("2026-12-28T15:00:00Z");
+var table = new float[SensorSample.SupportedBytes / 4];
+table[3] = 5;
+table[19] = 41;
+table[0x550 / 4] = 47;
+table[0x54C / 4] = 71;
+for (int core = 0; core < 16; core++)
+{
+    table[0xB90 / 4 + core] = .03125f;
+    table[0xCD0 / 4 + core] = 2;
+    table[0xD10 / 4 + core] = 8;
+    table[0xD50 / 4 + core] = 90;
+}
+SensorSample ParseTable() => SensorSample.Parse(table, 0x64020C);
+Assert(SensorSample.Parse(null, 0x64020C) == null && SensorSample.Parse(table, 0x64020D) == null, "revision boundary");
+Assert(SensorSample.Parse(table[..(0xE50/4)], 0x64020C) == null, "unsupported table size");
+var reference = ParseTable();
+Assert(reference is { CoreWatts: .5, PackageWatts: 5, GfxMHz: 0, Temp: 41, GfxTempC: 47, Cc6: 90, Quality: "valid" }, "known firmware domains");
+Assert(reference.GpuWatts == null && reference.SocWatts == null, "ambiguous offset cannot become watts");
+table[0x558 / 4] = float.NaN;
+Assert(ParseTable() is { GfxMHz: null, Cc6: 90, Quality: "partial" }, "isolate frequency");
+table[0xD10 / 4 + 3] = 50;
+var partial = ParseTable();
+Assert(partial.Cc6 == null && partial.CoreCc6[3] == null && partial.CoreCc6[2] == 90 && partial.CoreWatts == .5, "isolate residency");
+table[0xB90 / 4] = float.PositiveInfinity;
+Assert(ParseTable() is { CoreWatts: null, PackageWatts: 5 }, "never sum incomplete cores");
+BatteryMeter Meter(int rate, bool charging = false, bool drawing = true, bool online = false) =>
+    BatteryMeter.Parse(online, online, true, charging, drawing, 64000, 48000, rate);
+var invalidSource = PowerNative.BatteryInfo(new PowerNative.SystemPowerStatus { ACLineStatus = 255, BatteryLifePercent = 255 });
+Assert(invalidSource.Online == null && invalidSource.Percent == -1, "unknown power does not authorize a profile");
+Assert(PowerNative.BatteryInfo(new PowerNative.SystemPowerStatus { ACLineStatus = 1, BatteryLifePercent = 79 }) == (true,79), "AC status");
+var history = new FramePowerHistory();
+history.Add(Meter(-9000) with { SampleMs = 900 });
+history.Add(Meter(-18000) with { SampleMs = 1900 });
+history.Add(Meter(-25000) with { SampleMs = 1900 });
+Assert(history.At(899, 0) == null && history.At(1700,1000) == null, "no future samples or earlier profiles");
+Assert(history.At(1300,500)?.Watts == 9 && history.At(1900,900)?.Watts == 18, "display timestamp selects the matching unique measurement");
+Assert(history.At(3901,900) == null, "frame power expires after two seconds");
+history.Add(Meter(-1000, true, true, true));
+Assert(history.At(2000,900) == null, "power conflict drops the energy segment");
+Assert(Meter(-8518) is { Watts: 8.518, ChargeWatts: null, RemainingWh: 48, RawRateMw: -8518 }, "signed mW to W");
+Assert(Meter(18000, true, false, true) is { Watts: null, ChargeWatts: 18 }, "charge direction");
+Assert(Meter(-800, false, true, true) is { Watts: .8, Online: true }, "PD battery supplement");
+Assert(Meter(0, false, false, true) is { Direction: "idle", Watts: null }, "AC at rest");
+Assert(Meter(0) is { Quality: "invalid", RawRateMw: 0, Reason: "waiting_for_rate", Watts: null } &&
+    Meter(-1) is { Quality: "invalid", RawRateMw: -1, Reason: "invalid_rate", Watts: null }, "waiting for discharge versus unavailable");
+Assert(Meter(0, true, false, true) is { Quality: "invalid", ChargeWatts: null }, "charging before first rate sample");
+Assert(Meter(1000).Watts == null && Meter(int.MinValue).Watts == null && Meter(-300000).Watts == null, "direction and outliers");
+Assert(Meter(-1000, true, true, true) is { Watts: null, ChargeWatts: null, Quality: "invalid" }, "conflicting battery flags");
+Assert(BatteryMeter.Parse(false, true, true, false, true, 64000, 48000, -9000) == null, "discard source transition");
+Assert(BatteryMeter.Parse(false, false, true, false, true, 64000, 65000, -9000) == null, "capacity boundary");
+var usage = new LoadSampler.EngineUsage();
+usage.Add("pid_1_luid_A_phys_0_eng_0_engtype_3D", 0);
+usage.Add("pid_1_luid_A_phys_0_eng_1_engtype_Compute 0", double.NaN);
+Assert(usage.Graphics == 0 && usage.Compute == null && usage.Video == null, "real idle and missing counters");
+usage.Add("pid_2_luid_A_phys_0_eng_1_engtype_Compute 0", 55);
+usage.Add("pid_3_luid_A_phys_0_eng_1_engtype_Compute 0", 12);
+usage.Add("pid_3_luid_B_phys_0_eng_1_engtype_Compute 0", 61);
+usage.Add("pid_3_luid_A_phys_0_eng_7_engtype_Video Codec Engine", 11);
+Assert(usage.AllObserved && usage.Compute == 67 && usage.Video == 11, "busiest engine across adapters and spaced types");
+var display = new ActivitySignal(0, "idle", "", "unknown", 0, false, false, false) { DisplayHz = 180, DisplaySampleMs = 10 };
+Assert(display.DisplayFresh(15010) && !display.DisplayFresh(15011) && !display.DisplayFresh(9), "display sample TTL");
+Assert(!(display with { DisplayHz = null }).DisplayFresh(10), "display readback absent");
+var meterClock = new MeterClock();
+var baseTime = freshnessNow.UtcDateTime;
+Assert(meterClock.Step(0, baseTime, "BAT", false) == (true, true), "initial sample");
+for (int ms = 100; ms <= 20000; ms += 100)
+    Assert(meterClock.Step(ms, baseTime.AddMilliseconds(ms), "BAT", false) == (ms % 10000 == 0, false), "events do not cause oversampling");
+Assert(meterClock.Step(20100, baseTime.AddSeconds(20), "PD", false) == (true, true), "source change resets");
+Assert(meterClock.Step(20200, baseTime.AddSeconds(-5), "PD", false) == (true, true), "clock jump resets");
+Assert(meterClock.Step(20300, baseTime.AddSeconds(-5), "PD", true) == (true, true), "resume resets");
+Assert(meterClock.Step(54000, baseTime.AddSeconds(29), "PD", false) == (true, true), "long gap resets");
+Assert(SnapshotFreshness.Check("2026-12-28T14:59:50Z", freshnessNow).State == SnapshotAgeState.Fresh, "fresh telemetry timestamp");
+Assert(SnapshotFreshness.Check("2026-12-28T14:59:42Z", freshnessNow).State == SnapshotAgeState.Fresh, "freshness boundary");
+Assert(SnapshotFreshness.Check("2026-12-28T14:59:41Z", freshnessNow).State == SnapshotAgeState.Stale, "stale telemetry timestamp");
+Assert(SnapshotFreshness.Check("2026-12-28T15:00:06Z", freshnessNow).State == SnapshotAgeState.Future, "future telemetry timestamp");
+Assert(SnapshotFreshness.Check(null, freshnessNow).State == SnapshotAgeState.Missing, "missing telemetry timestamp");
+Assert(SnapshotFreshness.Check("not-a-timestamp", freshnessNow).State == SnapshotAgeState.Invalid, "invalid telemetry timestamp");
 var policy = new BatteryPolicy();
 foreach (bool away in new[] {false, true})
 foreach (string source in new[] {"BAT", "AC", "PD"})
@@ -91,8 +205,119 @@ foreach(var bad in new[]{"{}","{\"ChargeLimit\":101}","{\"TargetMinutes\":-1}","
 }
 foreach(var scenario in cfg.Scenarios.Keys)
     Assert(Merge(System.Text.Json.JsonSerializer.Serialize(new { Scene=scenario,SceneBias=1 })).SceneBiases[scenario]==1,scenario);
+var cmdPath = Path.Combine(Path.GetTempPath(), "pilot-check-" + Guid.NewGuid().ToString("N") + ".json");
+var commands = new PilotCommands(cmdPath, new PilotOptions());
+var commandId = Guid.NewGuid();
+int applies = 0, marks = 0;
+var instance = commands.InstanceId;
+PilotReply Apply(object request) => commands.Handle(System.Text.Json.JsonSerializer.SerializeToElement(request), _ => marks++, _ => applies++);
+object Request(Guid id, long expectedVersion, object patch) => new { Protocol = 2, InstanceId = instance,
+    RequestId = id, ExpectedRevision = expectedVersion, Patch = patch };
+try
+{
+    var invalidId = Guid.NewGuid();
+    var badPatches = new object[] { new { ChargeLimit = 101 }, new { TargetFps = "60" }, new { ResetPerCore = 42 },
+        new { ForgetApp = 1 }, new { Unknown = true }, new { Enable = 0 }, new { Learn = 0 }, 0,
+        System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>("{\"Bias\":0,\"Bias\":1}") };
+    foreach (object patch in badPatches)
+    {
+        var rejected = Apply(Request(invalidId, 0, patch));
+        Assert(!rejected.Ok && rejected.Status == "rejected" && rejected.RequestId == invalidId &&
+            rejected.InstanceId == instance && rejected.ConfigRevision == 0, "invalid patch has a correlated rejection");
+    }
+    Assert(Apply(new { Protocol = 99, RequestId = invalidId }).RequestId == invalidId, "correlate unknown protocol");
+    Assert(Apply(new { Protocol = 2, InstanceId = "invalid", RequestId = invalidId }).RequestId == invalidId, "correlate invalid instance");
+    Assert(!Apply(Request(Guid.Empty, 0, new { TargetFps = 60 })).Ok, "empty request id");
+    Assert(!Apply(new { Protocol = 2, InstanceId = instance, RequestId = invalidId, ExpectedRevision = "0", Patch = new { Bias = 1 } }).Ok,
+        "typed revision required");
+    var malformed = System.Text.Json.JsonSerializer.Serialize(Request(invalidId, 0, new { Bias = 1 }))
+        .Replace("\"Protocol\":2", "\"Protocol\":2,\"Protocol\":2");
+    Assert(!Apply(System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(malformed)).Ok, "no duplicate envelope fields");
+    var invalidTask = System.Text.Json.JsonSerializer.SerializeToElement(Request(invalidId, 0, new { Task = "start" }));
+    var failedTask = commands.Handle(invalidTask, _ => throw new InvalidOperationException(), _ => applies++);
+    Assert(!failedTask.Ok && failedTask.RequestId == invalidId && failedTask.Status == "rejected", "correlate unavailable task");
+    var blockedSave = new PilotCommands(Path.Combine(cmdPath, "missing", "options.json"), new PilotOptions());
+    var unsaved = blockedSave.Handle(System.Text.Json.JsonSerializer.SerializeToElement(new { Protocol = 2,
+        InstanceId = blockedSave.InstanceId, RequestId = invalidId, ExpectedRevision = 0, Patch = new { Bias = 2 } }), null, _ => applies++);
+    Assert(!unsaved.Ok && unsaved.Status == "rejected" && unsaved.RequestId == invalidId && blockedSave.ConfigRevision == 0 &&
+        blockedSave.Current.Bias == 0, "failed save does not advance revision");
+    Assert(applies == 0 && marks == 0 && commands.Last == null && commands.ConfigRevision == 0 && !File.Exists(cmdPath),
+        "rejections never trigger side effects");
+    var request = Request(commandId, 0, new { Bias = -1 });
+    var accepted = Apply(request);
+    Assert(accepted.Ok && commands.Current.Bias == -1 && accepted.ConfigRevision == 1, "versioned request");
+    Assert(Apply(request) == accepted && applies == 1, "retransmit is idempotent");
+    Assert(Apply(new { Protocol = 2, InstanceId = instance, RequestId = commandId }) == accepted && applies == 1, "reconnect query");
+    Assert(!Apply(Request(commandId, 1, new { Bias = 2 })).Ok && applies == 1, "reject changed payload");
+    Assert(!Apply(Request(Guid.NewGuid(), 0, new { Bias = 2 })).Ok, "reject previous intent");
+    Assert(!Apply(new { Protocol = 99 }).Ok, "unknown protocol");
+    Assert(!Apply(new { Protocol = 2, InstanceId = Guid.NewGuid(), RequestId = Guid.NewGuid(), ExpectedRevision = 1, Patch = new { Bias = 0 } }).Ok,
+        "stale service instance");
+    Assert(Apply(new { TargetFps = 75 }).Ok && commands.Current.TargetFps == 75 && applies == 2, "old client");
+    Assert(Apply(request).Status == "superseded" && applies == 2, "do not replay superseded requests");
+    var marker = Request(Guid.NewGuid(), 2, new { Task = "start" });
+    Assert(Apply(marker).Ok && Apply(marker).Ok && marks == 1, "one task marker");
+    Assert(Apply(new { BoostMinutes = 5 }).Ok && !Apply(new { BoostMinutes = 15 }).Ok, "no accidental extension");
+    Assert(Apply(new { BoostMinutes = 0 }).Ok && commands.Current.BoostUntilUtc == null, "cancel release");
+    var persisted = System.Text.Json.JsonSerializer.Deserialize<PilotOptions>(File.ReadAllBytes(cmdPath)).Validate();
+    Assert(persisted.Bias == -1 && persisted.TargetFps == 75, "legacy settings round trip");
+    bool badOptions = false;
+    try { (persisted with { ChargeLimit = 125 }).Validate(); } catch (InvalidDataException) { badOptions = true; }
+    Assert(badOptions, "corrupt settings rejected");
+    var window = new BoostWindow();
+    var end = baseTime.AddMinutes(5);
+    Assert(window.Active(end, baseTime, 4000) && !window.Active(end, baseTime.AddHours(-1), 304001), "monotonic boost bound");
+    var rolledBack = (persisted with { BoostUntilUtc = DateTime.UtcNow.AddHours(3) }).Validate();
+    Assert(rolledBack.BoostUntilUtc == null && rolledBack.Bias == -1 && rolledBack.TargetFps == 75, "cancel only unsafe boost");
+    var release = new PilotCommands(cmdPath, persisted with { BoostUntilUtc = end });
+    var timed = new BoostWindow();
+    Assert(release.GetEffectiveOptions(timed, baseTime, 0).BoostUntilUtc != null, "boost started");
+    var expired = release.GetEffectiveOptions(timed, baseTime.AddHours(-1), 300000);
+    Assert(expired.BoostUntilUtc == null && release.ConfigRevision == 1, "expiry updates revision");
+    var reloaded = System.Text.Json.JsonSerializer.Deserialize<PilotOptions>(File.ReadAllBytes(cmdPath));
+    Assert(reloaded.BoostUntilUtc == null && reloaded.Bias == -1 && reloaded.TargetFps == 75, "expired boost cannot resume on restart");
+    string target = new string('b', 32);
+    int deletes = 0;
+    PilotReply Clear(object request) => commands.Handle(System.Text.Json.JsonSerializer.SerializeToElement(request), _ => marks++, _ => applies++,
+        app => { if (app == target) deletes++; }, () => deletes++);
+    Assert(!Clear(new { ForgetApp = target }).Ok && !Clear(new { ClearChart = true }).Ok, "old clients cannot erase data");
+    var drop = Request(Guid.NewGuid(), commands.ConfigRevision, new { ForgetApp = target });
+    Assert(Clear(drop).Ok && Clear(drop).Ok && deletes == 1, "one deletion after reconnect");
+    Assert(!Clear(Request(Guid.NewGuid(), commands.ConfigRevision, new { ForgetApp = "other" })).Ok && deletes == 1, "malformed app identifier");
+    Assert(Clear(Request(Guid.NewGuid(), commands.ConfigRevision, new { ClearChart = true })).Ok && deletes == 2, "clear only trend data");
+    var pause = Request(Guid.NewGuid(), commands.ConfigRevision, new { PauseLearning = true, LearningApp = target });
+    Assert(Apply(pause).Ok && commands.Current.PausedApps.SetEquals(new[] { target }), "pause learning for a single application");
+    Assert(Apply(Request(Guid.NewGuid(), commands.ConfigRevision, new { PauseLearning = false, LearningApp = target })).Ok &&
+        commands.Current.PausedApps.Count == 0, "resume one application");
+    Assert(Apply(Request(Guid.NewGuid(), commands.ConfigRevision, new { ObserveFrames = true, AdaptiveFrames = false, LearnMode = "observe", TaskSeries = 3 })).Ok
+        && commands.Current.ObserveFrames && !commands.Current.AdaptiveFrames, "observation mode and task series");
+    bool invalidModes = false;
+    try { (commands.Current with { AdaptiveFrames = true }).Validate(); } catch (InvalidDataException) { invalidModes = true; }
+    Assert(invalidModes, "observation and feedback are mutually exclusive");
+    var oldState = new DaemonStateSnapshot { InstanceId = instance, Revision = 15 };
+    var newState = new DaemonStateSnapshot { InstanceId = instance, Revision = 16, ConfigRevision = 1 };
+    Assert(DaemonEngine.ChangedGroups(oldState, newState).SequenceEqual(new[] { "options" }), "changed groups");
+    newState.Revision++;
+    Assert(DaemonEngine.ChangedGroups(oldState, newState).Single() == "all", "revision gap requires full state");
+}
+finally
+{
+    File.Delete(cmdPath);
+    File.Delete(cmdPath + ".tmp");
+}
 var a = new ActivitySignal(30000,"task",new string('a',32),"office",12,false,false,false);
 var ps = new PowerSample(1000,false,false,true,true,72,12,48,64,5,10,0,0,2,7,95,50,null,a);
+var coreScores = Enumerable.Range(0, 16).Select(i => new CoreScore(i, i / 8, 100, 1, 90, i < 8 ? 88 : 100, true)).ToArray();
+var profile = new CoreProfile(coreScores, 1.1, 1.4, "fixture");
+var placement = new PilotOptions { SoftPlacement = true, PlacementApps = new() { a.AppId } };
+Assert(profile.Suggest(ps, placement) == 1, "eligible energy profile");
+Assert(profile.Suggest(ps, placement with { PlacementApps = new() }) == null, "placement requires opt-in");
+Assert(profile.Suggest(ps with { Online = true }, placement) == null, "skip CCD on mains");
+Assert(profile.Suggest(ps with { Activity = a with { ProcessId = 0 } }, placement) == null, "tray cannot receive a preference");
+Assert(profile.Suggest(ps with { Activity = a with { BackgroundCritical = true } }, placement) == null, "protected workload");
+Assert(profile.Suggest(ps with { Activity = a with { IdleMs = 500 } }, placement) == null, "no migration during input");
+Assert(profile.Suggest(ps with { Activity = a with { Fullscreen = true } }, placement) == null, "fullscreen protected");
+Assert(profile.Suggest(ps with { Activity = a with { Category = "remote" } }, placement) == null, "remote protected");
 var endurance = new Endurance();
 for(int j=0;j<3;j++)
 {

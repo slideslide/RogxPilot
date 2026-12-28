@@ -4,6 +4,24 @@ namespace RogxPowerDaemon;
 
 public enum LoadTier { Fixed, Idle, Light, Work, Compute, Graphics }
 
+// Only publish the targets needed by the scene picker. Dynamic limits come from the active tier.
+internal sealed record SceneSummary(bool Dynamic, bool Fallback, int? SplW, int? SpptW, int? FpptW, int? Epp)
+{
+    public static Dictionary<string, SceneSummary> From(DaemonConfig config)
+    {
+        var result = new Dictionary<string, SceneSummary>();
+        foreach (string key in DaemonConfig.BuildDefaultScenarios().Keys)
+        {
+            bool fallback = !config.Scenarios.TryGetValue(key, out var profile);
+            if (fallback) profile = config.Scenarios[key.Replace("_PD_", "_AC_")];
+            result[key] = config.AdaptiveBattery && key.EndsWith("_BAT_Open", StringComparison.Ordinal)
+                ? new SceneSummary(true, false, null, null, null, null)
+                : new SceneSummary(false, fallback, profile.SplW, profile.SpptW, profile.FpptW, profile.Epp);
+        }
+        return result;
+    }
+}
+
 public sealed class BatteryPolicy
 {
     public LoadTier Tier { get; private set; }
@@ -91,6 +109,7 @@ internal sealed class LoadSampler : IDisposable
     private ulong _idle, _total;
     private IntPtr _query, _counter, _buffer;
     private uint _capacity;
+    private bool _primed;
 
     public LoadSampler()
     {
@@ -117,7 +136,16 @@ internal sealed class LoadSampler : IDisposable
     {
         ComputeBusy = null;
         VideoBusy = null;
-        if (_counter == IntPtr.Zero || PdhCollectQueryData(_query) != 0) return null;
+        if (_counter == IntPtr.Zero || PdhCollectQueryData(_query) != 0)
+        {
+            _primed = false;
+            return null;
+        }
+        if (!_primed)
+        {
+            _primed = true;
+            return null;
+        }
         const uint formatDouble = 0x200;
         uint size = _capacity;
         uint status = PdhGetFormattedCounterArrayW(_counter, formatDouble, ref size, out var count, _buffer);
@@ -131,20 +159,45 @@ internal sealed class LoadSampler : IDisposable
         }
         if (status != 0 || count == 0) return null;
         int stride = Marshal.SizeOf<Item>();
-        var busy = new Dictionary<string, double>();
+        var usage = new EngineUsage();
         for (int i = 0; i < count; i++)
         {
             var item = Marshal.PtrToStructure<Item>(_buffer + i * stride);
-            if (item.Status > 1 || !(item.Value > 0)) continue;
-            var name = Marshal.PtrToStringUni(item.Name);
-            int start = name.IndexOf("_luid_", StringComparison.Ordinal);
-            if (start < 0 || !(name.Contains("engtype_3D") || name.Contains("engtype_Compute") || name.Contains("engtype_Video"))) continue;
-            string engine = name[start..];
-            busy[engine] = busy.GetValueOrDefault(engine) + item.Value;
+            if (item.Status > 1 || (item.Value == 0 && usage.AllObserved)) continue;
+            usage.Add(Marshal.PtrToStringUni(item.Name), item.Value);
         }
-        VideoBusy = Math.Min(100, busy.Where(pair => pair.Key.Contains("engtype_Video")).Select(pair => pair.Value).DefaultIfEmpty(0).Max());
-        ComputeBusy = Math.Min(100, busy.Where(pair => pair.Key.Contains("engtype_Compute")).Select(pair => pair.Value).DefaultIfEmpty(0).Max());
-        return Math.Min(100, busy.Where(pair => pair.Key.Contains("engtype_3D")).Select(pair => pair.Value).DefaultIfEmpty(0).Max());
+        VideoBusy = usage.Video;
+        ComputeBusy = usage.Compute;
+        return usage.Graphics;
+    }
+
+    // Valid zeroes establish the presence of an engine. Failed counters stay unknown.
+    internal sealed class EngineUsage
+    {
+        private readonly Dictionary<string, double> _busy = new(StringComparer.OrdinalIgnoreCase);
+        public double? Graphics { get; private set; }
+        public double? Video { get; private set; }
+        public double? Compute { get; private set; }
+        public bool AllObserved => Graphics.HasValue && Video.HasValue && Compute.HasValue;
+
+        public void Add(string name, double value)
+        {
+            if (string.IsNullOrEmpty(name) || !double.IsFinite(value) || value is < 0 or > 100) return;
+            int start = name.IndexOf("_luid_", StringComparison.OrdinalIgnoreCase);
+            int kind = name.IndexOf("_engtype_", StringComparison.OrdinalIgnoreCase);
+            if (start < 0 || kind <= start) return;
+            var type = name.AsSpan(kind + "_engtype_".Length);
+            double total = 0;
+            if (value > 0)
+            {
+                string engine = name[start..kind];
+                total = Math.Min(100, _busy.GetValueOrDefault(engine) + value);
+                _busy[engine] = total;
+            }
+            if (type.StartsWith("3D", StringComparison.OrdinalIgnoreCase)) Graphics = Math.Max(Graphics ?? 0, total);
+            else if (type.StartsWith("Video", StringComparison.OrdinalIgnoreCase)) Video = Math.Max(Video ?? 0, total);
+            else if (type.StartsWith("Compute", StringComparison.OrdinalIgnoreCase)) Compute = Math.Max(Compute ?? 0, total);
+        }
     }
 
     public void Dispose()

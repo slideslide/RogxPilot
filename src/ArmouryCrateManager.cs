@@ -100,7 +100,7 @@ public static class ScmNative
         finally { CloseServiceHandle(scm); }
     }
 
-    public static bool StartServiceByName(string name, int timeoutSec = 20)
+    public static bool StartServiceByName(string name, int timeoutSec = 20, CancellationToken stop = default)
     {
         IntPtr scm = OpenSCManager(null, null, 0x0001);
         if (scm == IntPtr.Zero) return false;
@@ -112,13 +112,13 @@ public static class ScmNative
             {
                 if (QueryServiceStatus(svc, out var st) && st.dwCurrentState == SERVICE_RUNNING)
                     return true;
-                StartService(svc, 0, null);
-                var deadline = DateTime.UtcNow.AddSeconds(timeoutSec);
-                while (DateTime.UtcNow < deadline)
+                if (!StartService(svc, 0, null) && Marshal.GetLastWin32Error() != 1056) return false;
+                long deadline = Environment.TickCount64 + 1000L * timeoutSec;
+                while (Environment.TickCount64 < deadline)
                 {
                     if (QueryServiceStatus(svc, out st) && st.dwCurrentState == SERVICE_RUNNING)
                         return true;
-                    Thread.Sleep(250);
+                    if (stop.WaitHandle.WaitOne(250)) return false;
                 }
                 return false;
             }
@@ -127,7 +127,7 @@ public static class ScmNative
         finally { CloseServiceHandle(scm); }
     }
 
-    public static bool StopServiceByName(string name, int timeoutSec = 15)
+    public static bool StopServiceByName(string name, int timeoutSec = 15, CancellationToken stop = default)
     {
         IntPtr scm = OpenSCManager(null, null, 0x0001);
         if (scm == IntPtr.Zero) return false;
@@ -139,13 +139,14 @@ public static class ScmNative
             {
                 if (QueryServiceStatus(svc, out var st) && st.dwCurrentState == SERVICE_STOPPED)
                     return true;
-                ControlService(svc, SERVICE_CONTROL_STOP, out _);
-                var deadline = DateTime.UtcNow.AddSeconds(timeoutSec);
-                while (DateTime.UtcNow < deadline)
+                if (st.dwCurrentState != 3 && !ControlService(svc, SERVICE_CONTROL_STOP, out _) &&
+                    Marshal.GetLastWin32Error() != 1062) return false;
+                long deadline = Environment.TickCount64 + 1000L * timeoutSec;
+                while (Environment.TickCount64 < deadline)
                 {
                     if (QueryServiceStatus(svc, out st) && st.dwCurrentState == SERVICE_STOPPED)
                         return true;
-                    Thread.Sleep(250);
+                    if (stop.WaitHandle.WaitOne(250)) return false;
                 }
                 return false;
             }
@@ -193,57 +194,53 @@ public sealed class ArmouryCrateManager
         return (any && bestActive >= minActiveThreads, bestActive, bestTotal, bestPid);
     }
 
-    public void StartForUser(DaemonConfig cfg)
+    public void StartForUser(DaemonConfig cfg, CancellationToken stop)
     {
         Logger.Info("Armoury Crate UI active -> yielding control & starting AC services");
         foreach (var svc in cfg.ManagedAcServices.Reverse())
         {
-            bool ok = ScmNative.StartServiceByName(svc, 20);
+            if (stop.IsCancellationRequested) return;
+            bool ok = ScmNative.StartServiceByName(svc, 20, stop);
             Logger.Info($"  Start service '{svc}': {(ok ? "OK" : "TIMEOUT/ERR")}");
         }
     }
 
-    public void ReclaimFromUser(DaemonConfig cfg, bool setManual = true)
+    public bool ReclaimFromUser(DaemonConfig cfg, bool setManual = true, CancellationToken stop = default)
     {
         Logger.Info("Reclaiming control from Armoury Crate...");
-        if (cfg.KillSuspendedArmouryCrateUwp)
-            KillProcesses(new[] { "ArmouryCrate" });
-
+        bool ready = true;
         foreach (var svc in cfg.ManagedAcServices)
         {
-            if (setManual) ScmNative.SetStartType(svc, ScmNative.SERVICE_DEMAND_START);
-            bool ok = ScmNative.StopServiceByName(svc, 15);
-            Logger.Info($"  Stop service '{svc}': {(ok ? "STOPPED" : "TIMEOUT")}");
-            if (!ok)
-            {
-                string exeHint = svc switch
-                {
-                    "ArmouryCrateService" => "ArmouryCrate.Service",
-                    "ROG Live Service" => "ROGLiveService",
-                    "LightingService" => "LightingService",
-                    "GameSDK Service" => "GameSDK",
-                    _ => ""
-                };
-                if (!string.IsNullOrEmpty(exeHint))
-                {
-                    Logger.Warn($"  Force-killing hung service process '{exeHint}'");
-                    KillProcesses(new[] { exeHint });
-                }
-            }
+            if (stop.IsCancellationRequested) return false;
+            bool manual = !setManual || ScmNative.SetStartType(svc, ScmNative.SERVICE_DEMAND_START);
+            bool stopped = ScmNative.StopServiceByName(svc, 15, stop);
+            ready &= manual && stopped;
+            Logger.Info($"  Stop service '{svc}': manual={manual} stopped={stopped}");
         }
-
+        if (!ready)
+        {
+            Logger.Warn("Armoury Crate ownership uncertain. Deferring hardware control.");
+            return false;
+        }
+        if (stop.IsCancellationRequested || ProbeUiState(cfg.AcActiveMinRunningThreads).Running) return false;
+        if (cfg.KillSuspendedArmouryCrateUwp)
+            KillProcesses(new[] { "ArmouryCrate" });
         KillProcesses(cfg.ManagedAcProcesses);
+        return true;
     }
 
-    public void RestoreAllAutomatic(DaemonConfig cfg)
+    public bool RestoreAllAutomatic(DaemonConfig cfg)
     {
         Logger.Info("Restoring Armoury Crate services to Automatic & starting...");
+        bool ready = true;
         foreach (var svc in cfg.ManagedAcServices.Reverse())
         {
-            ScmNative.SetStartType(svc, ScmNative.SERVICE_AUTO_START);
-            bool ok = ScmNative.StartServiceByName(svc, 20);
-            Logger.Info($"  Restore '{svc}': {(ok ? "OK" : "FAIL")}");
+            bool automatic = ScmNative.SetStartType(svc, ScmNative.SERVICE_AUTO_START);
+            bool running = ScmNative.StartServiceByName(svc, 20);
+            ready &= automatic && running;
+            Logger.Info($"  Restore '{svc}': automatic={automatic} running={running}");
         }
+        return ready;
     }
 
     private static void KillProcesses(IEnumerable<string> names)

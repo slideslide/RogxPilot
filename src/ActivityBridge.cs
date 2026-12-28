@@ -61,13 +61,26 @@ internal sealed class ActivityBridge : IDisposable
                             used = 0;
                             if (message is null || !IsValid(message)) continue;
                             ActivitySignal next = new(message.IdleMs, message.Kind, message.AppId, message.Category,
-                                message.ProcessId, message.Launched, message.Fullscreen, message.BackgroundCritical);
+                                message.ProcessId, message.Launched, message.Fullscreen, message.BackgroundCritical)
+                            {
+                                TaskProcessId = message.TaskProcessId, TaskProcessStartedUtc = message.TaskProcessStartedUtc,
+                                AppBuild = message.AppBuild, ProbeVersion = VerifiedVersion(message.ProbeVersion), ProbeBuild = message.ProbeBuild,
+                                ProbeRuntime = VerifiedVersion(message.ProbeRuntime), DisplayHz = message.DisplayHz,
+                                DisplaySampleMs = message.DisplaySampleMs, DisplayStatus = message.DisplayStatus switch
+                                {
+                                    "pending" or "verified" or "inactive" or "topology" or "changed-externally" or
+                                    "rejected" or "unavailable" or "unsupported" => message.DisplayStatus,
+                                    _ => null
+                                }
+                            };
                             Action? wake = null;
                             lock (_gate)
                             {
                                 bool changed = next.AppId != _latest.AppId || next.Kind != _latest.Kind ||
+                                    next.ProcessId != _latest.ProcessId || next.TaskProcessStartedUtc != _latest.TaskProcessStartedUtc ||
                                     next.Launched || next.BackgroundCritical != _latest.BackgroundCritical ||
-                                    next.Fullscreen != _latest.Fullscreen;
+                                    next.Fullscreen != _latest.Fullscreen || next.DisplayHz != _latest.DisplayHz ||
+                                    next.DisplayStatus != _latest.DisplayStatus || next.ProbeBuild != _latest.ProbeBuild;
                                 _latest = next;
                                 _receivedAt = Environment.TickCount64;
                                 if (changed) wake = _wake;
@@ -91,9 +104,13 @@ internal sealed class ActivityBridge : IDisposable
         }
     }
 
+    private static string? VerifiedVersion(string? text) =>
+        text is { Length: <= 30 } && Version.TryParse(text, out var version) ? version.ToString() : null;
+
     private static bool IsValid(ProbeMessage message) =>
         message.SentAtMs >= Environment.TickCount64 - 3000 && message.SentAtMs <= Environment.TickCount64 + 3000 &&
         message.IdleMs is >= 0 and <= 604800000 && message.ProcessId is >= 0 and <= 4194304 &&
+        message.TaskProcessId is >= 0 and <= 4194304 && message.TaskProcessStartedUtc >= 0 && message.AppBuild >= 0 &&
         message.AppId is { Length: <= 64 } && Regex.IsMatch(message.AppId, "^(|[0-9a-f]{32})$") &&
         message.Category is "unknown" or "game" or "video" or "browser" or "development" or "remote" or "office" or "other" &&
         message.Kind is "unknown" or "idle" or "input" or "foreground";
@@ -115,8 +132,17 @@ internal sealed class ActivityBridge : IDisposable
         public string AppId { get; set; } = "";
         public string Category { get; set; } = "unknown";
         public int ProcessId { get; set; }
+        public int TaskProcessId { get; set; }
+        public long TaskProcessStartedUtc { get; set; }
+        public long AppBuild { get; set; }
         public bool Launched { get; set; }
         public bool Fullscreen { get; set; }
         public bool BackgroundCritical { get; set; }
+        public string? ProbeVersion { get; set; }
+        public Guid? ProbeBuild { get; set; }
+        public string? ProbeRuntime { get; set; }
+        public int? DisplayHz { get; set; }
+        public long? DisplaySampleMs { get; set; }
+        public string? DisplayStatus { get; set; }
     }
 }

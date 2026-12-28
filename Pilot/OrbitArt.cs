@@ -1,4 +1,6 @@
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 
 namespace RogxPowerDaemon;
 
@@ -6,7 +8,7 @@ internal enum OrbitGlyph
 {
     Leaf, Waves, Bolt, Sliders, Timer, Close, Moon, Battery, Grid, Graph, Apps, Cpu,
     History, Auto, Pause, Screen, Check, Back, Pin, More, Power, Play, Clock, Eye,
-    Reset, Keyboard, Home, Gear, Chart, Sun, Manual, Cancel, Refresh, Info
+    Reset, Keyboard, Home, Gear, Chart, Sun, Manual, Cancel, Refresh, Info, Usb, Trash
 }
 
 internal static class OrbitArt
@@ -39,68 +41,152 @@ internal static class OrbitArt
         g.DrawPath(pen, path);
     }
 
-    internal static void Disc(Graphics g, RectangleF bounds, float? battery, float? watts, bool silk = false)
+    // Keep one raster per visible view. The live marks and power halo are drawn separately.
+    private static readonly List<(int Size, int Phase, bool Silk, Bitmap Image)> Surfaces = new(3);
+    private static readonly float[] Terrain = CreateTerrain();
+
+    private static float[] CreateTerrain()
     {
-        if (bounds.Width <= 1 || bounds.Height <= 1) return;
-        var state = g.Save();
-        g.SmoothingMode = SmoothingMode.AntiAlias;
-        float side = Math.Min(bounds.Width, bounds.Height);
-        float stroke = Math.Max(.65f, side / 300f);
-        float artLevel = silk ? .38f : .35f;
-        var accent = battery is <= 20
-            ? Color.FromArgb(220, 194, 163)
-            : silk ? Color.FromArgb(219, 222, 210) : Color.FromArgb(199, 218, 244);
-        float cx = bounds.Left + bounds.Width / 2, cy = bounds.Top + bounds.Height / 2;
-        float outer = side * .492f, radius = side * .382f;
-        using (var track = new Pen(Color.FromArgb((int)(48 * artLevel), accent), stroke))
-        {
-            g.DrawEllipse(track, cx - outer, cy - outer, outer * 2, outer * 2);
-            g.DrawEllipse(track, cx - radius, cy - radius, radius * 2, radius * 2);
-        }
-
-        const int ticks = 96;
-        int lit = battery.HasValue ? (int)Math.Round(ticks * Math.Clamp(battery.Value, 0, 100) / 100f) : 0;
-        for (int i = 0; i < ticks; i++)
-        {
-            float angle = (i / (float)ticks * 360f - 90) * MathF.PI / 180;
-            float major = i % 8 == 0 ? 5.5f : i % 4 == 0 ? 3.8f : 2f;
-            float opacity = (battery.HasValue ? (i < lit ? (i % 8 == 0 ? .87f : .57f) : .17f) : .32f) * artLevel;
-            using var pen = new Pen(Color.FromArgb((int)(accent.A * opacity), accent), i % 8 == 0 ? stroke * 1.16f : stroke * .78f);
-            float x1 = cx + MathF.Cos(angle) * (outer - major), y1 = cy + MathF.Sin(angle) * (outer - major);
-            float x2 = cx + MathF.Cos(angle) * (outer - 1), y2 = cy + MathF.Sin(angle) * (outer - 1);
-            g.DrawLine(pen, x1, y1, x2, y2);
-        }
-
-        var globe = new RectangleF(cx - radius, cy - radius, radius * 2, radius * 2);
-        using (var path = new GraphicsPath())
-        {
-            path.AddEllipse(globe);
-            var previous = g.Clip;
-            g.SetClip(path);
-            using (var baseBrush = new SolidBrush(Color.FromArgb(5, 7, 11))) g.FillEllipse(baseBrush, globe);
-            float power = Math.Clamp((watts ?? 8) / 42f, 0, 1);
-            var glowRect = new RectangleF(cx - radius * .24f, cy - radius * .91f, radius * 1.72f, radius * 1.72f);
-            using (var glow = new PathGradientBrush(path) { CenterPoint = new PointF(cx + radius * .34f, cy - radius * .30f) })
-            {
-                glow.CenterColor = Color.FromArgb((int)((44 + power * 40) * artLevel), accent);
-                glow.SurroundColors = new[] { Color.FromArgb(0, 0, 0, 0) };
-                using var cap = new SolidBrush(Color.FromArgb((int)((48 + power * 32) * artLevel), accent));
-                g.FillEllipse(cap, glowRect);
-                g.FillEllipse(glow, globe);
-            }
-            using (var shade = new LinearGradientBrush(globe, Color.FromArgb((int)(20 * artLevel), 224, 235, 249), Color.FromArgb(0, 20, 28, 45), 20f))
-                g.FillEllipse(shade, globe);
-            g.Clip = previous;
-        }
-
-        using (var edge = new Pen(Color.FromArgb((int)(76 * artLevel), accent), stroke * .8f)) g.DrawEllipse(edge, globe);
-        float markerAngle = (-90 + 360 * lit / ticks) * MathF.PI / 180;
-        float mx = cx + MathF.Cos(markerAngle) * outer, my = cy + MathF.Sin(markerAngle) * outer;
-        using (var halo = new SolidBrush(Color.FromArgb((int)(28 * artLevel), accent))) g.FillEllipse(halo, mx - side * .021f, my - side * .021f, side * .042f, side * .042f);
-        using (var dot = new SolidBrush(Color.FromArgb((int)(accent.A * artLevel), accent))) g.FillEllipse(dot, mx - side * .007f, my - side * .007f, side * .014f, side * .014f);
-        g.Restore(state);
+        var seed = new Random(7635);
+        var field = new float[256 * 256];
+        for (int i = 0; i < field.Length; i++) field[i] = seed.NextSingle();
+        return field;
     }
 
+    private static float Noise(float x, float y)
+    {
+        int i = (int)MathF.Floor(x), j = (int)MathF.Floor(y);
+        float u = x - i, v = y - j;
+        int a = i & 255, b = (i + 1) & 255, p = (j & 255) << 8, q = ((j + 1) & 255) << 8;
+        return (1 - v) * ((1 - u) * Terrain[p + a] + u * Terrain[p + b]) +
+            v * ((1 - u) * Terrain[q + a] + u * Terrain[q + b]);
+    }
+
+    private static Bitmap Moon(int size, int phase, bool silk)
+    {
+        int index = Surfaces.FindIndex(entry => entry.Size == size && entry.Phase == phase && entry.Silk == silk);
+        if (index >= 0)
+        {
+            var cached = Surfaces[index];
+            Surfaces.RemoveAt(index);
+            Surfaces.Add(cached);
+            return cached.Image;
+        }
+        var pixels = new int[size * size];
+        float radius = size * .366f, half = (size - 1) / 2f;
+        float art = silk ? .38f : .35f;
+        float fraction = phase / 100f;
+        for (int y = 0; y < size; y++)
+        for (int x = 0; x < size; x++)
+        {
+            float a = (x - half) / radius, b = (y - half) / radius;
+            float d = MathF.Sqrt(a * a + b * b), edge = d - 1;
+            if (edge > .35f) continue;
+            float sun = (.73f * a - .683f * b) / Math.Max(d, .001f);
+            float lit = Math.Max(0, sun);
+            float flare = MathF.Pow(lit, 45);
+            float intensity;
+            if (edge > 0)
+            {
+                float veil = .78f + .42f * Noise(85 * a, 85 * b);
+                intensity = ((9 + lit * 70 + flare * 155) * MathF.Exp(-edge * 14) +
+                    (14 + lit * 180) * MathF.Exp(-edge * 78)) * veil * (1 - edge / .35f);
+            }
+            else
+            {
+                float z = MathF.Sqrt(Math.Max(0, 1 - d * d));
+                float p = 6 * a + 2 * z, q = 6 * b + 4 * z;
+                float rough = .31f * Noise(p, q) + .32f * Noise(3 * p, 3 * q) +
+                    .21f * Noise(12 * p, 12 * q) + .16f * Terrain[(y & 255) * 256 + (x & 255)];
+                float crescent = Math.Max(0, sun - z * (2.95f - 1.94f * fraction + .62f * rough));
+                intensity = (14 * (1 - z) + crescent * crescent * (240 + fraction * 245) +
+                    14 * lit * lit * lit * MathF.Pow(1 - z, 3)) * (.18f + 1.52f * rough);
+                if (silk)
+                {
+                    float strand = 0;
+                    for (int k = -3; k <= 3; k++)
+                    {
+                        float dist = b + .24f * a - .23f * MathF.Sin(3.7f * a + k * .22f) - k * .046f;
+                        strand += MathF.Exp(-MathF.Abs(dist) * 104);
+                    }
+                    intensity = intensity * .54f + strand * 239 * z;
+                }
+            }
+            intensity += (42 + 148 * lit + 153 * flare) * MathF.Exp(-MathF.Abs(edge) * radius * 1.38f);
+            float luminance = intensity * art;
+            int red = Math.Clamp((int)(luminance * (silk ? 1 : .86f)), 0, 255);
+            int green = Math.Clamp((int)(luminance * .946f), 0, 255);
+            int blue = Math.Clamp((int)(luminance * (silk ? .87f : 1.04f)), 0, 255);
+            int alpha = edge < 0 ? 255 : Math.Max(red, blue);
+            pixels[y * size + x] = (alpha << 24) | (red << 16) | (green << 8) | blue;
+        }
+        var bitmap = new Bitmap(size, size, PixelFormat.Format32bppPArgb);
+        var data = bitmap.LockBits(new Rectangle(0, 0, size, size), ImageLockMode.WriteOnly, bitmap.PixelFormat);
+        try { Marshal.Copy(pixels, 0, data.Scan0, pixels.Length); }
+        finally { bitmap.UnlockBits(data); }
+        if (Surfaces.Count == 3)
+        {
+            Surfaces[0].Image.Dispose();
+            Surfaces.RemoveAt(0);
+        }
+        Surfaces.Add((size, phase, silk, bitmap));
+        return bitmap;
+    }
+
+    internal static void Disc(Graphics g, RectangleF bounds, float? battery, float? watts, bool silk = false)
+    {
+        float side = Math.Min(bounds.Width, bounds.Height);
+        if (side < 4) return;
+        var state = g.Save();
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        float cx = bounds.Left + bounds.Width / 2, cy = bounds.Top + bounds.Height / 2;
+        float r = side * .424f, stroke = Math.Max(.9f, side / 248f);
+        Color accent = battery is <= 20 ? Color.FromArgb(244, 187, 130) :
+            silk ? Color.FromArgb(251, 228, 201) : Color.FromArgb(211, 231, 255);
+        if (watts is > 0)
+        {
+            float magnitude = Math.Clamp(watts.Value / 32f, 0, 1);
+            using var path = new GraphicsPath();
+            path.AddEllipse(bounds);
+            using var haze = new PathGradientBrush(path)
+            {
+                CenterPoint = new PointF(cx + side * .239f, cy - side * .239f),
+                CenterColor = Color.FromArgb((int)((silk ? .38f : .35f) * (25 + 125 * magnitude)), accent),
+                SurroundColors = new[] { Color.FromArgb(0, accent) }
+            };
+            g.FillPath(haze, path);
+        }
+        using var transform = g.Transform;
+        int size = Math.Clamp((int)Math.Round(side * transform.Elements[0]), 72, 720);
+        var texture = Moon(size, (int)Math.Round(battery ?? 0), silk);
+        g.DrawImage(texture, cx - side / 2, cy - side / 2, side, side);
+        var track = new RectangleF(cx - r, cy - r, r * 2, r * 2);
+        using var ring = new Pen(Color.FromArgb(55, accent), stroke);
+        if (battery == null) ring.DashPattern = new[] { 8f, 7f };
+        g.DrawEllipse(ring, track);
+        if (battery is float percent)
+        {
+            float sweep = percent * 3.6f;
+            using var arc = new Pen(Color.FromArgb(185, accent), stroke) { StartCap = LineCap.Round, EndCap = LineCap.Round };
+            if (sweep > 0) g.DrawArc(arc, track, -90, sweep);
+            using var tick = new Pen(accent, stroke * .85f);
+            for (int i = 0; i < 100; i++)
+            {
+                bool major = i % 5 == 0;
+                float angle = (i * 3.6f - 90) * MathF.PI / 180f;
+                float x = MathF.Cos(angle), y = MathF.Sin(angle);
+                float inner = r + side * .017f, outer = inner + side * (major ? .022f : .010f);
+                tick.Color = Color.FromArgb(i < percent ? (major ? 178 : 78) : (major ? 58 : 30), accent);
+                g.DrawLine(tick, cx + x * inner, cy + y * inner, cx + x * outer, cy + y * outer);
+            }
+            float end = (sweep - 90) * MathF.PI / 180;
+            var point = new PointF(cx + MathF.Cos(end) * r, cy + MathF.Sin(end) * r);
+            Dot(g, point, side * .030f, Color.FromArgb(25, accent));
+            Dot(g, point, side * .019f, Color.FromArgb(72, accent));
+            Dot(g, point, Math.Max(2, side * .012f), accent);
+        }
+        g.Restore(state);
+    }
     internal static void Draw(Graphics g, OrbitGlyph glyph, RectangleF bounds, Color color)
     {
         if (bounds.Width <= 0 || bounds.Height <= 0) return;
@@ -117,7 +203,9 @@ internal static class OrbitArt
                 using (var leaf = new GraphicsPath()) { leaf.AddBezier(-12, 10, -13, -4, 0, -15, 13, -11); leaf.AddBezier(13, -11, 14, 3, 3, 14, -12, 10); g.DrawPath(pen, leaf); }
                 g.DrawBezier(pen, -10, 10, -3, 5, 3, -4, 11, -10); g.DrawLine(pen, -2, 1, 2, 8); break;
             case OrbitGlyph.Waves:
-                g.DrawBezier(pen, -14, -7, -6, -20, 5, 7, 14, -6); g.DrawBezier(pen, -14, 3, -6, -10, 5, 17, 14, 4); g.DrawBezier(pen, -11, 12, -4, 2, 5, 21, 12, 11); break;
+                g.DrawBezier(pen, -14, -3, -7, -15, 5, 8, 14, -6);
+                g.DrawBezier(pen, -13, 5, -5, -7, 5, 16, 13, 2);
+                break;
             case OrbitGlyph.Bolt: g.DrawPolygon(pen, new[] { new PointF(3,-15), new PointF(-10,2), new PointF(-1,2), new PointF(-3,15), new PointF(11,-4), new PointF(2,-4) }); break;
             case OrbitGlyph.Sliders:
                 foreach (float x in new[] { -10f, 0f, 10f }) g.DrawLine(pen, x, -12, x, 12);
@@ -125,8 +213,20 @@ internal static class OrbitArt
             case OrbitGlyph.Timer: case OrbitGlyph.Clock:
                 g.DrawEllipse(pen, -12, -12, 24, 24); g.DrawLine(pen, 0, 0, 0, -7); g.DrawLine(pen, 0, 0, 7, 3);
                 if (glyph == OrbitGlyph.Timer) { g.DrawLine(pen, -4, -16, 4, -16); g.DrawLine(pen, 0, -16, 0, -12); } break;
+            case OrbitGlyph.Trash:
+                g.DrawLine(pen, -12, -8, 12, -8);
+                g.DrawArc(pen, -4, -12, 8, 8, 180, 180);
+                g.DrawBezier(pen, -9, -8, -7, 12, -9, 12, 0, 12);
+                g.DrawBezier(pen, 9, -8, 7, 12, 9, 12, 0, 12);
+                g.DrawLine(pen, -3, -3, -2.5f, 6);
+                g.DrawLine(pen, 3, -3, 2.5f, 6);
+                break;
             case OrbitGlyph.Close: case OrbitGlyph.Cancel: g.DrawLine(pen, -8, -8, 8, 8); g.DrawLine(pen, 8, -8, -8, 8); break;
             case OrbitGlyph.Moon: g.DrawArc(pen, -11, -13, 24, 26, -72, 280); g.DrawArc(pen, -5, -10, 16, 20, 108, 144); break;
+            case OrbitGlyph.Usb:
+                RoundRect(g, pen, new RectangleF(-14, -7, 28, 14), 7);
+                g.DrawLine(pen, -7, 0, 7, 0);
+                break;
             case OrbitGlyph.Battery:
                 RoundRect(g, pen, new RectangleF(-12, -8, 22, 16), 2); g.DrawRectangle(pen, 10, -4, 3, 8); g.DrawLine(pen, -8, 0, 5, 0); break;
             case OrbitGlyph.Grid: case OrbitGlyph.Apps:
