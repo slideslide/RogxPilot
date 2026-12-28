@@ -82,9 +82,9 @@ internal static class OrbitArt
             var glowRect = new RectangleF(cx - radius * .24f, cy - radius * .91f, radius * 1.72f, radius * 1.72f);
             using (var glow = new PathGradientBrush(path) { CenterPoint = new PointF(cx + radius * .34f, cy - radius * .30f) })
             {
-                glow.CenterColor = Color.FromArgb((int)((14 + power * 31) * artLevel), accent);
+                glow.CenterColor = Color.FromArgb((int)((44 + power * 40) * artLevel), accent);
                 glow.SurroundColors = new[] { Color.FromArgb(0, 0, 0, 0) };
-                using var cap = new SolidBrush(Color.FromArgb((int)((18 + power * 23) * artLevel), accent));
+                using var cap = new SolidBrush(Color.FromArgb((int)((48 + power * 32) * artLevel), accent));
                 g.FillEllipse(cap, glowRect);
                 g.FillEllipse(glow, globe);
             }

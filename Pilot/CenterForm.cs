@@ -100,8 +100,8 @@ internal sealed class CenterForm : Form
         Font = new Font("Microsoft YaHei UI", 10F, FontStyle.Regular, GraphicsUnit.Point);
         AutoScaleDimensions = new SizeF(96, 96);
         AutoScaleMode = AutoScaleMode.Dpi;
-        MinimumSize = quick ? new Size(430, 420) : new Size(700, 510);
-        Size = quick ? new Size(756, 700) : new Size(1040, 790);
+        MinimumSize = quick ? new Size(400, 430) : new Size(700, 510);
+        Size = quick ? new Size(430, 460) : new Size(1040, 790);
         StartPosition = FormStartPosition.CenterScreen;
 
         var icon = TrayApp.TrayIcon();
@@ -368,7 +368,23 @@ internal sealed class CenterForm : Form
         var hint = Style.Label("", 9, false, Style.Dim);
         hint.AutoSize = false;
         hint.TextAlign = ContentAlignment.MiddleCenter;
+        hint.Visible = false;
         hint.SetBounds(12, 252, hero.Width - 24, 30);
+        void ShowHint(string text)
+        {
+            hint.Text = text;
+            hint.Visible = true;
+        }
+        void HideHintWhenPointerLeavesHero()
+        {
+            bool pointerInside = hero.ClientRectangle.Contains(hero.PointToClient(Cursor.Position));
+            if (!pointerInside && !hero.ContainsFocus)
+            {
+                hint.Text = "";
+                hint.Visible = false;
+            }
+        }
+        hero.MouseLeave += (_, _) => HideHintWhenPointerLeavesHero();
         void ShowDiscDetails()
         {
             PilotState.RefreshSync();
@@ -380,10 +396,13 @@ internal sealed class CenterForm : Form
                 "PD" or "AC" => "外接供电",
                 _ => "功率未知"
             };
-            hint.Text = $"{battery} · {minutes} · {power}";
+            ShowHint($"{battery} · {minutes} · {power}");
         }
         disc.Click += (_, _) => ShowDiscDetails();
         disc.Enter += (_, _) => ShowDiscDetails();
+        disc.MouseEnter += (_, _) => ShowDiscDetails();
+        disc.MouseLeave += (_, _) => HideHintWhenPointerLeavesHero();
+        disc.Leave += (_, _) => HideHintWhenPointerLeavesHero();
         hero.Controls.Add(hint);
 
         int selected = Math.Clamp(GetInt("Options.Bias", 0) + 1, 0, 2);
@@ -414,9 +433,12 @@ internal sealed class CenterForm : Form
                 foreach (var item in modeButtons) { item.Selected = item == button; item.Invalidate(); }
                 foreach (var item in modeButtons) item.AccessibleDescription = item == button ? "当前选中偏好" : "未选中";
                 Style.Send(new { Bias = biases[index] });
-                hint.Text = names[index] + "偏好";
+                ShowHint(names[index] + "偏好");
             };
-            button.Enter += (_, _) => hint.Text = names[index] + "偏好";
+            button.Enter += (_, _) => ShowHint(names[index] + "偏好");
+            button.MouseEnter += (_, _) => ShowHint(names[index] + "偏好");
+            button.MouseLeave += (_, _) => HideHintWhenPointerLeavesHero();
+            button.Leave += (_, _) => HideHintWhenPointerLeavesHero();
             modeButtons.Add(button);
             modes.Controls.Add(button);
         }
@@ -425,7 +447,7 @@ internal sealed class CenterForm : Form
         var actions = new FlowLayoutPanel
         {
             AutoSize = false, WrapContents = false, FlowDirection = FlowDirection.LeftToRight,
-            BackColor = Color.Black, Size = new Size(176, 56), Location = new Point((hero.Width - 176) / 2, 8)
+            BackColor = Color.Black, Size = new Size(212, 56), Location = new Point((hero.Width - 212) / 2, 8)
         };
         var timerToggle = new OrbitSymbolButton(OrbitGlyph.Timer, "限时性能释放")
         {
@@ -449,9 +471,15 @@ internal sealed class CenterForm : Form
         _quickTips.SetToolTip(timerToggle, "限时性能释放");
         _quickTips.SetToolTip(settingsToggle, "续航、显示和运行设置");
         _quickTips.SetToolTip(overviewButton, "设备概览");
-        timerToggle.Enter += (_, _) => hint.Text = "限时性能释放";
-        settingsToggle.Enter += (_, _) => hint.Text = "续航与显示设置";
-        overviewButton.Enter += (_, _) => hint.Text = "设备概览";
+        timerToggle.Enter += (_, _) => ShowHint("限时性能释放");
+        timerToggle.MouseEnter += (_, _) => ShowHint("限时性能释放");
+        timerToggle.MouseLeave += (_, _) => HideHintWhenPointerLeavesHero();
+        settingsToggle.Enter += (_, _) => ShowHint("续航与显示设置");
+        settingsToggle.MouseEnter += (_, _) => ShowHint("续航与显示设置");
+        settingsToggle.MouseLeave += (_, _) => HideHintWhenPointerLeavesHero();
+        overviewButton.Enter += (_, _) => ShowHint("设备概览");
+        overviewButton.MouseEnter += (_, _) => ShowHint("设备概览");
+        overviewButton.MouseLeave += (_, _) => HideHintWhenPointerLeavesHero();
         actions.Controls.AddRange(new Control[] { timerToggle, settingsToggle, overviewButton });
         hero.Controls.Add(actions);
 
@@ -499,7 +527,18 @@ internal sealed class CenterForm : Form
         page.Controls.Add(hero);
         page.Controls.Add(timed);
         page.Controls.Add(preferences);
-        page.ClientSizeChanged += (_, _) => hero.Width = Math.Max(300, page.ClientSize.Width - page.Padding.Horizontal - SystemInformation.VerticalScrollBarWidth);
+        void FitHero()
+        {
+            if (page.ClientSize.Width <= 0) return;
+            int available = page.ClientSize.Width - page.Padding.Horizontal - SystemInformation.VerticalScrollBarWidth;
+            hero.Width = Math.Max(360, available);
+            disc.Left = (hero.Width - disc.Width) / 2;
+            hint.SetBounds(12, 252, hero.Width - 24, 30);
+            modes.Left = (hero.Width - modes.Width) / 2;
+            actions.Left = (hero.Width - actions.Width) / 2;
+        }
+        page.ClientSizeChanged += (_, _) => FitHero();
+        page.VisibleChanged += (_, _) => { if (page.Visible) FitHero(); };
         return page;
     }
 
@@ -1075,6 +1114,9 @@ internal sealed class CenterForm : Form
             _glyph = glyph;
             AccessibleName = label;
             TabStop = true;
+            BackColor = Color.Black;
+            FlatAppearance.MouseOverBackColor = Eclipse.Hover;
+            FlatAppearance.MouseDownBackColor = Eclipse.Line;
         }
         protected override void OnPaint(PaintEventArgs e)
         {
