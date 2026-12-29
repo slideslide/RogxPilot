@@ -10,7 +10,7 @@ using Microsoft.Win32.SafeHandles;
 
 internal static class Program
 {
-private const string ProbeVersion = "3.1.0";
+private const string ProbeVersion = "3.1.1";
 private static readonly Guid ProbeBuild = typeof(Program).Assembly.ManifestModule.ModuleVersionId;
 private static readonly string ProbeRuntime = Environment.Version.ToString();
 

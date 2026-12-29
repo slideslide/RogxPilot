@@ -511,11 +511,12 @@ internal static class Inspect
             Check(!tray.Visible, "isolated tray");
             var menu = tray.ContextMenuStrip!;
             Call(menu, "OnOpening", new System.ComponentModel.CancelEventArgs());
-            Check(!menu.Items[4].Enabled, "through gated while hidden");
-            Check(menu.Items.Count == 11, "tray entry count " + menu.Items.Count);
+            ToolStripMenuItem Entry(string title) => menu.Items.OfType<ToolStripMenuItem>().Single(item => item.Text == title);
+            Check(!Entry("启用鼠标穿透").Enabled, "through gated while hidden");
+            Check(menu.Items.Count == 12 && Entry("家庭网络").Enabled, "tray networks shortcut");
             CaptureMenu(menu, "tray");
-            CaptureMenu(((ToolStripMenuItem)menu.Items[5]).DropDown, "tray-layout");
-            var tasks = (ToolStripMenuItem)menu.Items[9];
+            CaptureMenu(Entry("组件布局").DropDown, "tray-layout");
+            var tasks = Entry("计量同一应用的重复任务");
             Call(tasks.DropDown, "OnOpening", new System.ComponentModel.CancelEventArgs());
             Check(!tasks.DropDownItems[0].Enabled && !tasks.DropDownItems[1].Enabled && !tasks.DropDownItems[2].Enabled, "tray unavailable task actions");
             CaptureMenu(tasks.DropDown, "tray-tasks");
@@ -799,22 +800,52 @@ internal static class Inspect
         Check(locUndo?.Description == "自动位置判定", "undo captures LocationMode");
         Check(PilotState.RestoreSetting(locUndo!).GetAwaiter().GetResult() == null &&
             PilotState.Get("Options.LocationMode") == "auto" && PilotState.Get("LocationSource") == "wifi", "undo restores auto location");
-        var wifiBtn = Symbol("将当前 Wi-Fi 加入或移出运行期家庭网络（配置项请用 home-wifi 管理）");
-        Check(wifiBtn.Enabled && PilotState.GetBool("ConnectedWifiTrusted") && PilotState.GetInt("HomeSsidCount") == 2, "runtime Wi-Fi initially trusted");
-        wifiBtn.PerformClick();
-        Check(!PilotState.GetBool("ConnectedWifiTrusted") && PilotState.GetInt("HomeSsidCount") == 1 &&
-            PilotState.Get("LocationSource") == "away" && !PilotState.GetBool("IsHomeWifi"), "untrust runtime Wi-Fi");
-        PilotState.Trail.Observe();
-        Check(PilotState.Trail.Entries[^1].Source.Contains("家庭网络"), "trail records Wi-Fi trust");
-        wifiBtn.PerformClick();
-        Check(PilotState.GetBool("ConnectedWifiTrusted") && PilotState.GetInt("HomeSsidCount") == 2 &&
-            PilotState.Get("LocationSource") == "wifi", "re-trust runtime Wi-Fi");
-        Visible(form).OfType<FlowLayoutPanel>().First(p => p.AutoScroll).ScrollControlIntoView(wifiBtn);
+        form.ShowHomeNetworks();
         Pump(form);
         Snap(form, "location");
-        ((JsonArray)PilotState.Data["Options"]!["ExtraHomeSsids"]!).Clear();
+        var input = Visible(form).OfType<TextBox>().Single(c => c.AccessibleName == "家庭 Wi-Fi 名称（SSID）");
+        bool Shows(string name) => Visible(form).OfType<Label>().Any(l => l.Text == name);
+        void Remove(string name)
+        {
+            var label = Visible(form).OfType<Label>().Single(l => l.Text == name);
+            label.Parent!.Controls.OfType<OrbitButton>().Single(b => b.AccessibleName == "移出家庭网络").PerformClick();
+            Pump(form);
+        }
+        Check(Shows("Orbit 5G") && Shows("Orbit Studio"), "initial current and offline networks");
+        Remove("Orbit Studio");
+        Key(form, Keys.Escape);
+        Check(Shows("Orbit Studio") && !form.IsDisposed, "cancel remove");
+        Remove("Orbit Studio");
+        Click("确认移出");
+        Check(!Shows("Orbit Studio") && PilotState.GetInt("HomeSsidCount") == 1, "remove offline base");
+        Remove("Orbit 5G");
+        Click("确认移出");
+        Check(!PilotState.GetBool("ConnectedWifiTrusted") && PilotState.GetInt("HomeSsidCount") == 0 &&
+            PilotState.Get("LocationSource") == "away" && !PilotState.GetBool("IsHomeWifi"), "last network removed");
+        PilotState.Trail.Observe();
+        Check(PilotState.Trail.Entries[^1].Source.Contains("家庭网络"), "trail records Wi-Fi trust");
+        Snap(form, "network-join");
+        Click("加入当前网络");
+        Check(PilotState.GetBool("ConnectedWifiTrusted") && PilotState.Get("LocationSource") == "wifi", "re-add current Wi-Fi");
+        input.Text = "Orbit 5G";
+        Check(!Symbol("添加家庭网络").Enabled, "disable duplicate");
+        input.Text = new string('测', 11);
+        Check(!Symbol("添加家庭网络").Enabled, "reject long UTF-8 name");
+        foreach (string name in new[] { "Orbit Studio", " 起居室 & 5G ", "orbit 5G" })
+        {
+            input.Text = name;
+            PilotState.Notify("");
+            Check(input.Text == name, "preserve draft during refresh");
+            Click("添加家庭网络");
+            Check(input.Text.Length == 0, "clear confirmed input");
+        }
+        Check(Shows(" 起居室 & 5G ") && PilotState.GetInt("HomeSsidCount") == 4, "whitespace and case preserved");
+        Click("下一页网络");
+        Check(Shows("orbit 5G"), "page 2 exact case");
+        Click("上一页网络");
+        PilotState.Data.Remove("NetworkRevision");
         PilotState.Notify("");
-        Check(!wifiBtn.Enabled && Readings.WifiTrustLabel.Contains("home-wifi"), "baseline config SSID disables runtime remove button");
+        Check(!Shows("Orbit Studio") && input.ReadOnly && !Symbol("添加家庭网络").Enabled, "legacy service read only");
         PilotState.InitializePreview();
         form.SelectPage(1);
         Click("性能优先");

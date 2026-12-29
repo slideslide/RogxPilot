@@ -14,7 +14,7 @@ internal static class Program
     {
         ApplicationConfiguration.Initialize();
         bool preview = args.Contains("--preview", StringComparer.OrdinalIgnoreCase);
-        string previewWindow = args.FirstOrDefault(x => x is "quick" or "center" or "widget") ?? "quick";
+        string previewWindow = args.FirstOrDefault(x => x is "quick" or "center" or "widget" or "networks") ?? "quick";
         if (preview) PilotState.InitializePreview();
         if (args.Length >= 2 && args[0] == "--selftest")
         {
@@ -94,7 +94,11 @@ internal static class Program
         }
         string mutexName = preview ? @"Local\RogxPilot.Preview.Tray" : @"Local\RogxPilot.Tray";
         using var mutex = new Mutex(true, mutexName, out var created);
-        if (created) Application.Run(new TrayApp(args.SequenceEqual(new[] { "--compare" }), preview ? previewWindow : null));
+        if (created)
+        {
+            var initial = preview ? previewWindow : args.Contains("--widget") ? "widget" : null;
+            Application.Run(new TrayApp(args.SequenceEqual(new[] { "--compare" }), initial, args.Contains("--through")));
+        }
         return 0;
     }
 
@@ -157,6 +161,16 @@ internal static class PilotState
         ["Energy"] = new JsonObject { ["Watts"] = 9.6, ["SampledUtc"] = DateTime.UtcNow.ToString("O") }, ["Options"] = new JsonObject { ["Bias"] = 0 }
     };
     internal static void Restore(JsonObject data) => Data = data;
+    private static readonly string[] PreviewBase = { "Orbit Studio" };
+    internal static NetworkDirectory PreviewNetworks()
+    {
+        var options = Data["Options"]?.Deserialize<PilotOptions>() ?? new();
+        string ssid = Get("WifiSsid", "");
+        return new(true, Guid.Parse(Get("InstanceId")), GetInt("ConfigRevision"), GetInt("NetworkRevision"),
+            options.HomeNetworks(PreviewBase), PilotOptions.ValidSsid(ssid) ? new[] { ssid } : Array.Empty<string>(),
+            PreviewBase.Intersect(options.ExcludedHomeSsids).ToArray(), PilotOptions.MaxExtraNetworks - options.ExtraHomeSsids.Count);
+    }
+
     public static void InitializePreview()
     {
         _preview = true;
@@ -170,7 +184,8 @@ internal static class PilotState
           "LidOpen": true,
           "ActiveScenario": "Home_BAT_Open",
           "ActiveScenarioLabel": "家中 · 离电 · 开盖",
-          "WifiSsid": "Preview-Home-5G",
+          "NetworkRevision": 1,
+          "WifiSsid": "Orbit 5G",
           "IsHomeWifi": true,
           "LocationSource": "wifi",
           "HomeSsidCount": 2,
@@ -205,7 +220,7 @@ internal static class PilotState
             "ChargeLimit": 80, "RefreshHz": 60, "TargetFps": 60,
             "AdaptiveFrames": false, "EcoBackground": false,
             "Learn": false, "LearnMode": "adaptive", "TaskSeries": 1, "PausedApps": [], "ObserveFrames": false,
-            "SoftPlacement": false, "LocationMode": "auto", "ExtraHomeSsids": ["Preview-Home-5G"], "SceneBiases": {}
+            "SoftPlacement": false, "LocationMode": "auto", "ExtraHomeSsids": ["Orbit 5G"], "SceneBiases": {}
           },
           "Energy": { "Watts": 8.4, "RemainingWh": 50.3, "FullWh": 64.2, "ChargeWatts": 0 },
           "Sensors": {
@@ -228,7 +243,7 @@ internal static class PilotState
         }
         """) as JsonObject ?? new();
         var now = DateTimeOffset.UtcNow;
-        Data["Version"] = "3.1.0";
+        Data["Version"] = "3.1.1";
         Data["Protocol"] = 2;
         Data["InstanceId"] = Guid.NewGuid().ToString("D");
         Data["ConfigRevision"] = 0L;
@@ -493,15 +508,15 @@ internal static class PilotState
                 diagnostics["TaskStatus"] = command switch { "start" => "计量中", "complete" => "已模拟完成一次任务", _ => "已取消" };
                 return null;
             }
-            var options = (Data["Options"]?.Deserialize<PilotOptions>() ?? new()).Merge(change);
+            var options = (Data["Options"]?.Deserialize<PilotOptions>() ?? new()).Merge(change, PreviewBase);
             Data["Options"] = JsonSerializer.SerializeToNode(options);
             if (change.TryGetProperty("LocationMode", out _) || change.TryGetProperty("HomeWifiSsid", out _))
             {
                 string ssid = Get("WifiSsid", "");
-                bool hasSsid = ssid.Length > 0 && ssid != "—";
-                bool trusted = hasSsid && options.ExtraHomeSsids.Contains(ssid);
+                string[] bound = options.HomeNetworks(PreviewBase);
+                bool trusted = bound.Contains(ssid, StringComparer.Ordinal);
                 Data["ConnectedWifiTrusted"] = trusted;
-                Data["HomeSsidCount"] = 1 + options.ExtraHomeSsids.Count;
+                Data["HomeSsidCount"] = bound.Length;
                 var (home, source) = options.LocationMode switch
                 {
                     "home" => (true, "manual_home"),
@@ -510,6 +525,7 @@ internal static class PilotState
                 };
                 Data["IsHomeWifi"] = home;
                 Data["LocationSource"] = source;
+                Data["ActiveScenario"] = (home ? "Home" : "Away") + "_" + Get("PowerSource") + (GetBool("LidOpen") ? "_Open" : "_Closed");
             }
             Data["Category"] = options.Corrections.GetValueOrDefault(Get("AppId"), "office");
             bool allowed = options.Learn && options.Mode == "manual" && options.Enabled && options.LearnMode != "frozen" &&
@@ -567,7 +583,7 @@ internal sealed class TrayApp : ApplicationContext
     private readonly WindowsFormsSynchronizationContext _ui = new();
     private bool _closing;
 
-    public TrayApp(bool compare, string? previewWindow = null)
+    public TrayApp(bool compare, string? previewWindow = null, bool through = false)
     {
         var menu = Eclipse.Menu();
         var glyphImages = new List<Bitmap>();
@@ -587,6 +603,11 @@ internal sealed class TrayApp : ApplicationContext
         };
         menu.Items.Add(Entry(OrbitGlyph.Sliders, "快捷控制", (_, _) => Open(true)));
         menu.Items.Add(Entry(OrbitGlyph.Home, "控制中心", (_, _) => Open(false)));
+        menu.Items.Add(Entry(OrbitGlyph.Wifi, "家庭网络", (_, _) =>
+        {
+            Open(false);
+            GetPanel(false).ShowHomeNetworks();
+        }));
         menu.Items.Add(new ToolStripSeparator());
         var widgetEntry = Entry(OrbitGlyph.Moon, "显示桌面组件", (_, _) => ToggleWidget());
         var passEntry = Entry(OrbitGlyph.Eye, "启用鼠标穿透", (_, _) => _widget?.ToggleClickThrough());
@@ -647,8 +668,16 @@ internal sealed class TrayApp : ApplicationContext
         if (compare) Application.Idle += BeginComparison;
         if (previewWindow != null)
         {
-            if (previewWindow == "widget") ToggleWidget();
-            else Open(previewWindow == "quick");
+            if (previewWindow == "widget")
+            {
+                ToggleWidget();
+                if (through) _widget?.ToggleClickThrough();
+            }
+            else
+            {
+                Open(previewWindow == "quick");
+                if (previewWindow == "networks") GetPanel(false).ShowHomeNetworks();
+            }
         }
     }
 

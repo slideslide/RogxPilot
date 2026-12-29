@@ -98,6 +98,7 @@ internal static class Program
             case "list":
                 var list = cfg.GetConfiguredHomeSsids();
                 Console.WriteLine($"LocationMode={cfg.HomeLocationMode} HomeOnEthernet={cfg.HomeOnEthernet} HomeBatteryLimit={cfg.HomeBatteryLimit}% HomeSsidCount={list.Length}");
+                Console.WriteLine("以下为安装基础名单。含客户端增删的生效名单见托盘 → 家庭网络。");
                 foreach (string s in list) Console.WriteLine($"  - {s}");
                 return 0;
             case "add":
@@ -127,6 +128,7 @@ internal static class Program
                 if (args.Length < 2) return Usage();
                 string toRemove = args[1];
                 var remaining = cfg.GetConfiguredHomeSsids().Where(s => !string.Equals(s, toRemove, StringComparison.Ordinal)).ToArray();
+                if (remaining.Length == 0) cfg.AllowEmptyHomeWifi = true;
                 cfg.HomeWifiSsid = remaining.Length > 0 ? remaining[0] : "";
                 cfg.HomeWifiSsids = remaining.Skip(1).ToArray();
                 DaemonConfig.Save(ConfigPath, cfg);
@@ -184,10 +186,12 @@ internal static class Program
         int? tab = AtkAcpi.DstsVal(AtkAcpi.IdTabletMode);
         var ssids = WifiNative.GetConnectedSsids();
         bool eth = WifiNative.HasWiredEthernet();
-        var (atHome, locSource) = cfg.ResolveLocation(ssids, eth);
+        string file = Path.Combine(Root, "PilotData", "options.json");
+        var options = File.Exists(file) ? (JsonSerializer.Deserialize<PilotOptions>(File.ReadAllBytes(file)) ?? throw new InvalidDataException()).Validate() : new PilotOptions();
+        var (atHome, locSource) = cfg.ResolveLocation(ssids, eth, options.LocationMode, options.ExtraHomeSsids, options.ExcludedHomeSsids);
         var ac = new ArmouryCrateManager();
         var ui = ac.ProbeUiState(cfg.AcActiveMinRunningThreads);
-        Console.WriteLine($"Online={online} Battery={pct}% ChargerMode={chg} Home={atHome}({locSource}) Eth={eth} HomeSsidCount={cfg.GetConfiguredHomeSsids().Length} CpuTemp={temp}C Fans={cf}/{gf}(x100) TabletMode={tab}");
+        Console.WriteLine($"Online={online} Battery={pct}% ChargerMode={chg} Home={atHome}({locSource}) Eth={eth} HomeSsidCount={options.HomeNetworks(cfg.GetConfiguredHomeSsids()).Length} CpuTemp={temp}C Fans={cf}/{gf}(x100) TabletMode={tab}");
         Console.WriteLine($"ArmouryCrate UI: active={ui.Running} threads={ui.ActiveThreads}/{ui.TotalThreads} pid={ui.Pid}");
         foreach (var kv in ac.GetServiceStates(cfg)) Console.WriteLine($"  SVC {kv.Key}: {kv.Value}");
         if (ScmNative.GetServiceState(Name) == ScmNative.SERVICE_RUNNING)

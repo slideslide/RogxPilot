@@ -581,6 +581,8 @@ public static class WifiNative
         public Dot11Ssid Dot11Ssid;
     }
 
+    private static readonly System.Text.UTF8Encoding StrictUtf8 = new(false, true);
+
     public static string[] GetConnectedSsids()
     {
         IntPtr handle = IntPtr.Zero;
@@ -608,10 +610,11 @@ public static class WifiNative
                     if (WlanQueryInterface(handle, ref g, WLAN_INTF_OPCODE_CURRENT_CONNECTION, IntPtr.Zero, out _, out attrPtr, out _) == 0 && attrPtr != IntPtr.Zero)
                     {
                         var attr = Marshal.PtrToStructure<WlanConnectionAttributes>(attrPtr);
-                        string ssid = attr.Dot11Ssid.SsidLength > 0 && attr.Dot11Ssid.SsidLength <= 32
-                            ? System.Text.Encoding.UTF8.GetString(attr.Dot11Ssid.Ssid, 0, (int)attr.Dot11Ssid.SsidLength)
-                            : attr.ProfileName ?? "";
-                        if (!string.IsNullOrEmpty(ssid) && seen.Add(ssid))
+                        if (attr.Dot11Ssid.SsidLength is 0 or > 32) continue;
+                        string ssid;
+                        try { ssid = StrictUtf8.GetString(attr.Dot11Ssid.Ssid, 0, (int)attr.Dot11Ssid.SsidLength); }
+                        catch (System.Text.DecoderFallbackException) { continue; }
+                        if (DaemonConfig.IsValidSsid(ssid) && seen.Add(ssid))
                             results.Add(ssid);
                     }
                 }

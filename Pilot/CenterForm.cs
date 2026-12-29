@@ -3,7 +3,7 @@ using System.Text.Json.Nodes;
 
 namespace RogxPowerDaemon;
 
-internal sealed class CenterForm : Form
+internal sealed partial class CenterForm : Form
 {
     private sealed class ChoiceButton : ActionButton
     {
@@ -419,6 +419,7 @@ internal sealed class CenterForm : Form
     {
         if (index < 0 || index >= TabCount) return;
         if (_selectedPage == 0 && index != 0) (_quickOrbit ?? _overviewOrbit)?.ResetInteraction();
+        if (_selectedPage == 2 && index != 2 && !_quick) ForgetNetworkView();
         if (_selectedPage != index) DismissClear(false);
         if (_selectedPage != index && _rollbackConfirm != null) _rollbackConfirm.Visible = false;
         if (_selectedPage != index && _exportConfirm != null) _exportConfirm.Visible = false;
@@ -444,6 +445,12 @@ internal sealed class CenterForm : Form
     {
         if (keyData == Keys.Escape)
         {
+            if (_pendingRemoval != null)
+            {
+                _pendingRemoval = null;
+                RefreshNetworks();
+                return true;
+            }
             if (_clearConfirm != null)
             {
                 DismissClear(true);
@@ -677,6 +684,7 @@ internal sealed class CenterForm : Form
     private Control BuildScenes()
     {
         var page = Page(columns: true);
+        page.Controls.Add(BuildNetworks());
         var active = Card("场景");
         AddLive(active, "Scenario", "正在使用");
         foreach (string location in new[] { "Home", "Away" })
@@ -713,28 +721,6 @@ internal sealed class CenterForm : Form
         page.Controls.Add(detail);
         page.Controls.Add(preview);
         page.Controls.Add(current);
-        var locationCard = Card("位置判定");
-        locationCard.Controls.Add(Row("位置模式",
-            Option(OrbitGlyph.Auto, "自动判定（家庭 Wi-Fi 或有线网络）", () => PilotState.Get("Options.LocationMode", "auto") == "auto",
-                () => Style.Send(new { LocationMode = "auto" })),
-            Option(OrbitGlyph.Home, "手动设为在家", () => PilotState.Get("Options.LocationMode", "auto") == "home",
-                () => Style.Send(new { LocationMode = "home" })),
-            Option(OrbitGlyph.Forward, "手动设为外出", () => PilotState.Get("Options.LocationMode", "auto") == "away",
-                () => Style.Send(new { LocationMode = "away" }))));
-        bool HasWifi()
-        {
-            string ssid = PilotState.Get("WifiSsid", "");
-            return ssid.Length > 0 && ssid != "—" && PilotOptions.ValidSsid(ssid);
-        }
-        bool WifiTrusted() => PilotState.GetBool("ConnectedWifiTrusted") || PilotState.Get("LocationSource", "") == "wifi";
-        var wifiButton = Option(OrbitGlyph.Wifi, "将当前 Wi-Fi 加入或移出运行期家庭网络（配置项请用 home-wifi 管理）",
-            WifiTrusted,
-            () => Style.Send(new { HomeWifiSsid = PilotState.Get("WifiSsid", ""), TrustWifi = !WifiTrusted() }),
-            () => !PilotClient.Legacy && HasWifi() && (!WifiTrusted() || Readings.CurrentWifiInExtra));
-        locationCard.Controls.Add(Row("家庭网络", wifiButton));
-        AddLive(locationCard, "LocationStatus", "判定来源");
-        AddLive(locationCard, "WifiTrust", "当前网络");
-        page.Controls.Add(locationCard);
         return page;
     }
 
@@ -1406,7 +1392,7 @@ internal sealed class CenterForm : Form
             Set("Owner", OwnerStatus);
             Set("PptMatch", Readings.LimitReadout);
             Set("LocationStatus", Readings.LocationSourceLabel);
-            Set("WifiTrust", Readings.WifiTrustLabel);
+            RefreshNetworks();
             RefreshSceneCaption();
         }
         else if (_selectedPage == 3) RefreshApplications(writable);

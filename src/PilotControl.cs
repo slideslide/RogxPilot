@@ -16,11 +16,11 @@ internal sealed class PilotControl
     public Action<string> MarkTask { get; set; }
     public Action<string> ForgetApp { get; set; }
     public Action ClearChart { get; set; }
-    public PilotControl(string directory, object gate)
+    public PilotControl(string directory, object gate, string[] baseline)
     {
         _gate = gate;
         string file = Path.Combine(directory, "options.json");
-        Commands = new PilotCommands(file, new PilotOptions());
+        Commands = new PilotCommands(file, new PilotOptions(), baseline);
         try
         {
             var owner = new SecurityIdentifier(File.ReadAllText(Path.Combine(directory, "operator.sid")).Trim());
@@ -31,7 +31,7 @@ internal sealed class PilotControl
             if (File.Exists(file))
             {
                 var saved = JsonSerializer.Deserialize<PilotOptions>(File.ReadAllBytes(file));
-                Commands = new PilotCommands(file, saved?.Validate() ?? throw new InvalidDataException());
+                Commands = new PilotCommands(file, saved?.Validate() ?? throw new InvalidDataException(), baseline);
             }
             _ready = true;
         }
@@ -63,11 +63,14 @@ internal sealed class PilotControl
                 {
                     if (size == 0 || buffer[size - 1] != 10) throw new InvalidDataException();
                     using var doc = JsonDocument.Parse(buffer.AsMemory(0, size));
-                    PilotReply result;
+                    object result;
                     lock (_gate)
                     {
                         deadline.Token.ThrowIfCancellationRequested();
-                        result = Commands.Handle(doc.RootElement, MarkTask, applied, ForgetApp, ClearChart);
+                        var root = doc.RootElement;
+                        bool readNetworks = root.ValueKind == JsonValueKind.Object && root.EnumerateObject().Count() == 1 &&
+                            root.TryGetProperty("ReadHomeNetworks", out var read) && read.ValueKind == JsonValueKind.True;
+                        result = readNetworks ? Commands.ReadNetworks() : Commands.Handle(root, MarkTask, applied, ForgetApp, ClearChart);
                     }
                     response = JsonSerializer.Serialize(result);
                 }

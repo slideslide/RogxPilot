@@ -1,16 +1,17 @@
-<#
+﻿<#
 .SYNOPSIS
-    安装或初始化 ROGX Pilot / RogxPowerDaemon 3.1.0。
+    安装或初始化 ROGX Pilot / RogxPowerDaemon 3.1.1。
 .DESCRIPTION
     支持多家庭 Wi-Fi SSID、位置判定模式、有线视作在家、充电上限与亮度上限引导配置，
     设置目录 ACL、写入 operator.sid、执行 preflight 预检并注册服务和登录任务。
-    支持 -WhatIf 进行只读演练。不会覆盖已有 config.json，也不会自带第三方驱动或 DLL。
+    支持 -WhatIf 进行只读演练。已有配置仅更新显式指定的参数。第三方硬件依赖需单独准备。
 #>
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
     [string]$PackageDir = (Split-Path -Parent $PSScriptRoot),
     [string]$InstallDir = 'C:\ProgramData\RogxPowerDaemon',
     [string[]]$HomeSsids = @(),
+    [switch]$ConfigureWifiLater,
     [ValidateSet('wifi', 'always_home', 'always_away')]
     [string]$LocationMode = 'wifi',
     [switch]$HomeOnEthernet,
@@ -28,7 +29,17 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $resolvedPackage = [IO.Path]::GetFullPath($PackageDir)
-$resolvedInstall = [IO.Path]::GetFullPath($InstallDir)
+$resolvedInstall = [IO.Path]::GetFullPath($InstallDir).TrimEnd('\')
+if ($resolvedInstall.Length -le 3 -or $resolvedInstall -eq [IO.Path]::GetFullPath($env:ProgramData) -or
+    $resolvedInstall -eq $resolvedPackage.TrimEnd('\')) {
+    throw '请使用独立的服务安装子目录。'
+}
+if (Test-Path -LiteralPath $resolvedInstall) {
+    $directory = Get-Item -LiteralPath $resolvedInstall
+    if (-not $directory.PSIsContainer -or $directory.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw '安装目标需为实际目录。'
+    }
+}
 
 function Test-IsAdmin {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -42,13 +53,29 @@ if (-not $WhatIfPreference -and -not (Test-IsAdmin)) {
 
 $daemonSrc = Join-Path $resolvedPackage 'daemon'
 $probeSrc = Join-Path $resolvedPackage 'probe'
-$pilotSrc = Join-Path $resolvedPackage 'pilot'
+$pilotSrc = Join-Path $resolvedPackage 'Pilot'
 foreach ($dir in @($daemonSrc, $probeSrc, $pilotSrc)) {
     if (-not (Test-Path -LiteralPath $dir)) {
         throw "发布包目录缺失：$dir"
     }
 }
 
+$dedup = [System.Collections.Generic.List[string]]::new()
+$seen = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+foreach ($ssid in $HomeSsids) {
+    if ([string]::IsNullOrWhiteSpace($ssid) -or $ssid -ceq 'YOUR_HOME_SSID' -or $ssid -match '\p{Cc}' -or [Text.Encoding]::UTF8.GetByteCount($ssid) -gt 32) {
+        throw '家庭 Wi-Fi 名称需为 1–32 个 UTF-8 字节，且不得含控制字符。'
+    }
+    if ($seen.Add($ssid)) { $dedup.Add($ssid) }
+}
+if ($dedup.Count -gt 32) { throw '家庭 Wi-Fi 数量上限为 32。' }
+if ($ConfigureWifiLater -and ($dedup.Count -gt 0 -or $LocationMode -ne 'wifi')) {
+    throw '先配置或稍后配置 Wi-Fi 请选择其中一种。'
+}
+$operatorPath = Join-Path $resolvedInstall 'PilotData\operator.sid'
+if (!$PSBoundParameters.ContainsKey('OperatorSid') -and (Test-Path -LiteralPath $operatorPath)) {
+    $OperatorSid = [IO.File]::ReadAllText($operatorPath).Trim()
+}
 if ([string]::IsNullOrWhiteSpace($OperatorSid)) {
     $OperatorSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 }
@@ -64,46 +91,50 @@ $targetDataDir = Join-Path $resolvedInstall 'PilotData'
 
 if ($PSCmdlet.ShouldProcess($resolvedInstall, '创建目录并复制发布包文件（保留已有 config.json 和 PilotData）')) {
     New-Item -ItemType Directory -Force -Path $targetDaemonDir, $targetPilotDir, $targetProbeDir, $targetDataDir | Out-Null
+    & icacls $targetDaemonDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*$($parsedSid.Value):(OI)(CI)RX" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw '设置服务目录权限失败。' }
+    & icacls $targetDataDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*$($parsedSid.Value):(OI)(CI)RX" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw '设置数据目录权限失败。' }
     Copy-Item -Path (Join-Path $daemonSrc '*') -Destination $targetDaemonDir -Recurse -Force
     Copy-Item -Path (Join-Path $pilotSrc '*') -Destination $targetPilotDir -Recurse -Force
     Copy-Item -Path (Join-Path $probeSrc '*') -Destination $targetProbeDir -Recurse -Force
-
-    & icacls $targetDaemonDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*$($parsedSid.Value):(OI)(CI)RX" | Out-Null
-    & icacls $targetDataDir /inheritance:r /grant:r '*S-1-5-18:(OI)(CI)F' '*S-1-5-32-544:(OI)(CI)F' "*$($parsedSid.Value):(OI)(CI)M" | Out-Null
 }
 
 $daemonExe = Join-Path $targetDaemonDir 'RogxPowerDaemon.exe'
 $configPath = Join-Path $targetDaemonDir 'config.json'
 
 if ($PSCmdlet.ShouldProcess($configPath, '初始化配置并写入位置策略（已有配置保留并按参数更新）')) {
-    if (-not (Test-Path -LiteralPath $configPath)) {
+    $fresh = -not (Test-Path -LiteralPath $configPath)
+    if ($fresh) {
         & $daemonExe init-config | Out-Host
         if ($LASTEXITCODE -ne 0) { throw "init-config 失败，退码 $LASTEXITCODE" }
     }
     $cfg = Get-Content -LiteralPath $configPath -Raw -Encoding UTF8 | ConvertFrom-Json
-    $cfg.HomeLocationMode = $LocationMode
-    $cfg.HomeOnEthernet = [bool]$HomeOnEthernet
-    $cfg.HomeBatteryLimit = $HomeBatteryLimit
-    $cfg.AwayAcBatteryLimit = $AwayBatteryLimit
-    $cfg.BatteryBrightnessCap = $BatteryBrightnessCap
-    if ($HomeSsids.Count -gt 0) {
-        $dedup = New-Object 'System.Collections.Generic.List[string]'
-        $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
-        foreach ($raw in $HomeSsids) {
-            $s = $raw.Trim()
-            if ($s.Length -gt 0 -and $seen.Add($s)) {
-                $dedup.Add($s)
-            }
-        }
-        if ($dedup.Count -gt 32) { throw '家庭 Wi-Fi 数量上限为 32。' }
-        if ($dedup.Count -gt 0) {
-            $cfg.HomeWifiSsid = $dedup[0]
-            $cfg.HomeWifiSsids = if ($dedup.Count -gt 1) { @($dedup[1..($dedup.Count - 1)]) } else { @() }
+    $changes = @{}
+    $keys = @{ LocationMode = 'HomeLocationMode'; HomeOnEthernet = 'HomeOnEthernet'; HomeBatteryLimit = 'HomeBatteryLimit'; AwayBatteryLimit = 'AwayAcBatteryLimit'; BatteryBrightnessCap = 'BatteryBrightnessCap' }
+    foreach ($key in $keys.Keys) {
+        if ($PSBoundParameters.ContainsKey($key)) {
+            $changes[$keys[$key]] = if ($key -eq 'HomeOnEthernet') { [bool]$HomeOnEthernet } else { $PSBoundParameters[$key] }
         }
     }
-    $tmpCfg = "$configPath.tmp"
-    $cfg | ConvertTo-Json -Depth 12 | Set-Content -LiteralPath $tmpCfg -Encoding UTF8
-    Move-Item -LiteralPath $tmpCfg -Destination $configPath -Force
+    if ($dedup.Count -gt 0) {
+        $changes.HomeWifiSsid = $dedup[0]
+        $changes.HomeWifiSsids = [string[]]@($dedup | Select-Object -Skip 1)
+    }
+    if ($ConfigureWifiLater) {
+        $changes.AllowEmptyHomeWifi = $true
+        $changes.HomeLocationMode = 'wifi'
+    }
+    if ($changes.Count -gt 0) {
+        foreach ($key in $changes.Keys) { $cfg | Add-Member -NotePropertyName $key -NotePropertyValue $changes[$key] -Force }
+        $tmpCfg = "$configPath.$([guid]::NewGuid()).tmp"
+        try {
+            $cfg | ConvertTo-Json -Depth 32 | Set-Content -LiteralPath $tmpCfg -Encoding UTF8
+            [IO.File]::Replace($tmpCfg, $configPath, "$configPath.before-$([guid]::NewGuid())")
+        } finally {
+            if (Test-Path -LiteralPath $tmpCfg) { Remove-Item -LiteralPath $tmpCfg }
+        }
+    }
 }
 
 if ($PSCmdlet.ShouldProcess((Join-Path $targetDataDir 'operator.sid'), "写入操作用户 SID ($($parsedSid.Value))")) {
@@ -119,8 +150,7 @@ if (-not (Test-Path -LiteralPath $zenDll)) {
 if ($PSCmdlet.ShouldProcess($targetDaemonDir, '运行 preflight 预检')) {
     & $daemonExe preflight $targetDaemonDir | Out-Host
     if ($LASTEXITCODE -ne 0) {
-        Write-Warning "preflight 未通过（退码 $LASTEXITCODE），已跳过自动服务安装。请按提示补齐依赖或配置。"
-        $SkipServiceInstall = $true
+        throw "preflight 未通过（退码 $LASTEXITCODE）。请补齐依赖或配置后重试，服务及登录任务注册已跳过。"
     }
 }
 
@@ -149,5 +179,5 @@ if (-not $SkipPilotTask -and $PSCmdlet.ShouldProcess('RogxPower-Pilot', "注册�
 if ($WhatIfPreference) {
     Write-Host "ROGX Pilot 只读演练完成（位置模式 $LocationMode，拟写入家庭 Wi-Fi $($HomeSsids.Count) 个，有线视作在家 $([bool]$HomeOnEthernet)）。"
 } else {
-    Write-Host "ROGX Pilot 安装流程完成（位置模式 $LocationMode，家庭 Wi-Fi $($HomeSsids.Count) 个，有线视作在家 $([bool]$HomeOnEthernet)）。"
+    Write-Host "ROGX Pilot 安装流程完成。登录后右键托盘 → 家庭网络，核对生效名单。"
 }

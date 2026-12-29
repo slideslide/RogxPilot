@@ -2,6 +2,7 @@
   "HomeWifiSsid": "",
   "HomeWifiSsids": [],
   "HomeLocationMode": "wifi",
+  "AllowEmptyHomeWifi": false,
   "HomeOnEthernet": false,
   "HomeBatteryLimit": 80,
   "PollIntervalSeconds": 2,

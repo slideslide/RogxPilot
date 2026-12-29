@@ -389,7 +389,37 @@ Assert(!DaemonConfig.IsValidSsid("") && !DaemonConfig.IsValidSsid("   ") && !Dae
 Assert(!DaemonConfig.IsValidSsid("bad\nssid") && !DaemonConfig.IsValidSsid("bad\0ssid"), "reject control-char SSID");
 Assert(!DaemonConfig.IsValidSsid(new string('A', 33)) && !DaemonConfig.IsValidSsid(new string('家', 11)), "reject >32 UTF-8 byte SSID");
 Assert(DaemonConfig.IsValidSsid(new string('A', 32)) && DaemonConfig.IsValidSsid(new string('家', 10)), "accept <=32 UTF-8 byte SSID");
-Assert(!DaemonConfig.BuildDefaultScenarios().Values.Any(p => p.PowerSchemeGuid == "47b0cf35-657d-4da7-853b-5e02f467ba42"), "no machine-specific scheme guid in defaults");
+Assert(DaemonConfig.BuildDefaultScenarios().Values.All(p => p.PowerSchemeGuid == DaemonConfig.DefaultBalancedSchemeGuid), "fresh profiles use portable Balanced scheme");
+var homeFile = Path.Combine(Path.GetTempPath(), "pilot-net-" + Guid.NewGuid().ToString("N") + ".json");
+try
+{
+    var homeCfg = new DaemonConfig { HomeWifiSsid = "Base", HomeWifiSsids = new[] { "Base", "Downstairs" } };
+    var baseline = homeCfg.GetConfiguredHomeSsids();
+    var networkCommands = new PilotCommands(homeFile, new PilotOptions(), baseline);
+    networkCommands.ObserveNetworks(new[] { "Public", "Base" });
+    networkCommands.ObserveNetworks(new[] { "Public", "Base" });
+    var directory = networkCommands.ReadNetworks();
+    Assert(directory.Connected.Length == 2 && directory.NetworkRevision == 1 && directory.ConfigRevision == 0 &&
+        directory.Bound.SequenceEqual(baseline) && !File.Exists(homeFile), "read list is side-effect free");
+    PilotReply Change(string name, bool enabled, long version) => networkCommands.Handle(
+        System.Text.Json.JsonSerializer.SerializeToElement(new { Protocol = 2, InstanceId = networkCommands.InstanceId,
+            RequestId = Guid.NewGuid(), ExpectedRevision = version, Patch = new { HomeWifiSsid = name, TrustWifi = enabled } }), null, _ => { });
+    Assert(Change("Base", false, 0).Ok && !Change("Base", true, 0).Ok, "remove and reject stale re-add");
+    Assert(Change(" 首页 & WiFi ", true, 1).Ok && !Change(new string('客', 11), true, 2).Ok, "UTF-8 network edit");
+    var saved = System.Text.Json.JsonSerializer.Deserialize<PilotOptions>(File.ReadAllBytes(homeFile))!.Validate();
+    networkCommands = new PilotCommands(homeFile, saved, baseline);
+    Assert(networkCommands.ReadNetworks().Bound.SequenceEqual(new[] { "Downstairs", " 首页 & WiFi " }) &&
+        networkCommands.ReadNetworks().Restorable.SequenceEqual(new[] { "Base" }), "reopen edited list");
+    Assert(!homeCfg.ResolveLocation(directory.Connected, false, "auto", saved.ExtraHomeSsids, saved.ExcludedHomeSsids).IsHome,
+        "base exclusion suppresses match on second interface");
+    Assert(saved.ForSnapshot().ExcludedHomeSsids.Count + saved.ForSnapshot().ExtraHomeSsids.Count == 0,
+        "snapshot excludes network lists");
+    Assert(Change("Base", true, 0).Ok && networkCommands.ReadNetworks().Bound.Length == 3 &&
+        networkCommands.Current.ExtraHomeSsids.Count == 1 && networkCommands.Current.ExcludedHomeSsids.Count == 0,
+        "restoring base network releases exclusion without using slot");
+    Assert(new DaemonConfig { AllowEmptyHomeWifi = true }.HasLocationConfig, "defer first SSID until tray setup");
+}
+finally { File.Delete(homeFile); }
 var locCfg = new DaemonConfig { HomeWifiSsid = "Home-A", HomeWifiSsids = new[] { "Home-B", "Home-A", "home-a" } };
 Assert(locCfg.GetConfiguredHomeSsids().SequenceEqual(new[] { "Home-A", "Home-B", "home-a" }), "ordinal dedup configured SSIDs");
 Assert(locCfg.GetEffectiveHomeSsids(new[] { "Home-B", "Office-C" }).SequenceEqual(new[] { "Home-A", "Home-B", "home-a", "Office-C" }), "merge effective SSIDs");

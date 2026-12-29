@@ -11,6 +11,7 @@ public sealed class DaemonConfig
     public string HomeWifiSsid { get; set; } = "";
     public string[] HomeWifiSsids { get; set; } = Array.Empty<string>();
     public string HomeLocationMode { get; set; } = "wifi";
+    public bool AllowEmptyHomeWifi { get; set; }
     public bool HomeOnEthernet { get; set; } = false;
     public int HomeBatteryLimit { get; set; } = 80;
     public int PollIntervalSeconds { get; set; } = 2;
@@ -51,7 +52,7 @@ public sealed class DaemonConfig
         {
             Label = "在家/原装供电/合盖待机(安静+保性能/不睡)",
             PerfMode = 2, SplW = 35, SpptW = 45, FpptW = 55, CoAll = -30,
-            PowerSchemeGuid = "64a64f24-65b9-4b56-befd-5ec1eaced9b3", // Silent
+            PowerSchemeGuid = DefaultBalancedSchemeGuid,
             OverlayGuid = "00000000-0000-0000-0000-000000000000",     // Balanced
             BoostMode = 1, Epp = 50, LidAction = 0, StandbyIdleSec = 0
         },
@@ -59,7 +60,7 @@ public sealed class DaemonConfig
         {
             Label = "在家/PD供电/合盖待机(安静+保性能/不睡)",
             PerfMode = 2, SplW = 30, SpptW = 38, FpptW = 45, CoAll = -30,
-            PowerSchemeGuid = "ee2528d8-0c7d-4ae0-b9c5-45cce8177a45", // PD Silent
+            PowerSchemeGuid = DefaultBalancedSchemeGuid,
             OverlayGuid = "00000000-0000-0000-0000-000000000000",
             BoostMode = 1, Epp = 55, LidAction = 0, StandbyIdleSec = 0
         },
@@ -68,7 +69,7 @@ public sealed class DaemonConfig
         {
             Label = "在家/原装供电/开盖使用(全血释放)",
             PerfMode = 1, SplW = 93, SpptW = 93, FpptW = 93, CoAll = -30,
-            PowerSchemeGuid = "6fecc5ae-f350-48a5-b669-b472cb895ccf", // Turbo
+            PowerSchemeGuid = DefaultBalancedSchemeGuid,
             OverlayGuid = "ded574b5-45a0-4f42-8737-46345c09c238",     // Best Performance
             BoostMode = 2, Epp = 0, LidAction = 0, StandbyIdleSec = 0
         },
@@ -76,7 +77,7 @@ public sealed class DaemonConfig
         {
             Label = "在家/PD供电/开盖使用(PD高能释放)",
             PerfMode = 0, SplW = 55, SpptW = 65, FpptW = 75, CoAll = -30,
-            PowerSchemeGuid = "62346f4c-22a8-45c0-adf0-24a1cb9f2739", // PD Turbo
+            PowerSchemeGuid = DefaultBalancedSchemeGuid,
             OverlayGuid = "ded574b5-45a0-4f42-8737-46345c09c238",
             BoostMode = 2, Epp = 15, LidAction = 0, StandbyIdleSec = 0
         },
@@ -94,7 +95,7 @@ public sealed class DaemonConfig
         {
             Label = "在家/离电/开盖使用(省电+不错性能)",
             PerfMode = 2, SplW = 28, SpptW = 35, FpptW = 45, CoAll = -30,
-            PowerSchemeGuid = "64a64f24-65b9-4b56-befd-5ec1eaced9b3", // Silent
+            PowerSchemeGuid = DefaultBalancedSchemeGuid,
             OverlayGuid = "961cc777-2547-4f9d-8174-7d86181b8a7a",
             BoostMode = 3, Epp = 70, LidAction = 0, StandbyIdleSec = 600
         },
@@ -120,7 +121,7 @@ public sealed class DaemonConfig
         {
             Label = "在外/原装供电/开盖使用(兼顾快充+高性能)",
             PerfMode = 0, SplW = 65, SpptW = 75, FpptW = 85, CoAll = -30,
-            PowerSchemeGuid = "27fa6203-3987-4dcc-918d-748559d549ec", // Performance
+            PowerSchemeGuid = DefaultBalancedSchemeGuid,
             OverlayGuid = "00000000-0000-0000-0000-000000000000",
             BoostMode = 2, Epp = 25, LidAction = 1, StandbyIdleSec = 0
         },
@@ -128,7 +129,7 @@ public sealed class DaemonConfig
         {
             Label = "在外/PD供电/开盖使用(保充电速率+较多性能)",
             PerfMode = 2, SplW = 35, SpptW = 42, FpptW = 50, CoAll = -30,
-            PowerSchemeGuid = "db6638c8-3605-4d77-aa4d-df84a49947ac", // PD Performance
+            PowerSchemeGuid = DefaultBalancedSchemeGuid,
             OverlayGuid = "00000000-0000-0000-0000-000000000000",
             BoostMode = 3, Epp = 60, LidAction = 1, StandbyIdleSec = 0
         },
@@ -146,7 +147,7 @@ public sealed class DaemonConfig
         {
             Label = "在外/离电/开盖使用(省电与性能均衡)",
             PerfMode = 2, SplW = 22, SpptW = 28, FpptW = 35, CoAll = -30,
-            PowerSchemeGuid = "64a64f24-65b9-4b56-befd-5ec1eaced9b3",
+            PowerSchemeGuid = DefaultBalancedSchemeGuid,
             OverlayGuid = "961cc777-2547-4f9d-8174-7d86181b8a7a",
             BoostMode = 3, Epp = 80, LidAction = 1, StandbyIdleSec = 300
         }
@@ -193,14 +194,15 @@ public sealed class DaemonConfig
 
     public bool HasLocationConfig =>
         HomeLocationMode is "always_home" or "always_away" ||
-        HomeOnEthernet ||
+        AllowEmptyHomeWifi || HomeOnEthernet ||
         GetConfiguredHomeSsids().Length > 0;
 
     public (bool IsHome, string Source) ResolveLocation(
         IEnumerable<string>? connectedSsids,
         bool hasEthernet,
         string? overrideMode = null,
-        IEnumerable<string>? extraSsids = null)
+        IEnumerable<string>? extraSsids = null,
+        IEnumerable<string>? exclusions = null)
     {
         if (overrideMode == "home") return (true, "manual_home");
         if (overrideMode == "away") return (false, "manual_away");
@@ -208,6 +210,7 @@ public sealed class DaemonConfig
         if (HomeLocationMode == "always_away") return (false, "config_away");
         if (HomeOnEthernet && hasEthernet) return (true, "ethernet");
         var trusted = new HashSet<string>(GetEffectiveHomeSsids(extraSsids), StringComparer.Ordinal);
+        if (exclusions != null) trusted.ExceptWith(exclusions);
         if (trusted.Count > 0 && connectedSsids != null)
         {
             foreach (string ssid in connectedSsids)
@@ -292,7 +295,7 @@ public sealed class ScenarioProfile
     public int SpptW { get; set; } = 45;   // 0x001200A0
     public int FpptW { get; set; } = 55;   // 0x001200C1
     public int CoAll { get; set; } = -30;  // MP1 0x4C, clamped [-40, 0]
-    public string PowerSchemeGuid { get; set; } = "64a64f24-65b9-4b56-befd-5ec1eaced9b3";
+    public string PowerSchemeGuid { get; set; } = DaemonConfig.DefaultBalancedSchemeGuid;
     public string OverlayGuid { get; set; } = "00000000-0000-0000-0000-000000000000";
     public int BoostMode { get; set; } = 2; // 0=Disabled, 1=Enabled, 2=Aggressive, 3=EfficientEnabled
     public int Epp { get; set; } = 50;      // 0..100

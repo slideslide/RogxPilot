@@ -34,11 +34,28 @@ internal sealed class PilotCommands
     public PilotReply Last { get; private set; }
     public long ConfigRevision { get; private set; }
 
-    public PilotCommands(string file, PilotOptions options)
+    private readonly string[] _baseline;
+    private string[] _connected = Array.Empty<string>();
+    public long NetworkRevision { get; private set; }
+
+    public PilotCommands(string file, PilotOptions options, string[] baseline = null)
     {
         _file = file;
+        _baseline = baseline ?? Array.Empty<string>();
         Current = options;
     }
+
+    public void ObserveNetworks(string[] connected)
+    {
+        if (_connected.SequenceEqual(connected, StringComparer.Ordinal)) return;
+        _connected = connected;
+        NetworkRevision++;
+    }
+
+    // Read only, on the same operator-only pipe as settings. Never attach names to receipts.
+    public NetworkDirectory ReadNetworks() => new(true, InstanceId, ConfigRevision, NetworkRevision,
+        Current.HomeNetworks(_baseline), _connected, _baseline.Intersect(Current.ExcludedHomeSsids, StringComparer.Ordinal).ToArray(),
+        PilotOptions.MaxExtraNetworks - Current.ExtraHomeSsids.Count);
 
     public PilotOptions GetEffectiveOptions(BoostWindow boost, DateTime utc, long tick)
     {
@@ -120,7 +137,7 @@ internal sealed class PilotCommands
             }
             else if (!reset)
             {
-                var next = Current.Merge(patch);
+                var next = Current.Merge(patch, _baseline);
                 if (patch.TryGetProperty("BoostMinutes", out _) && next.BoostUntilUtc.HasValue && Current.BoostUntilUtc > DateTime.UtcNow)
                     return Reject("限时释放已在运行，请先取消");
                 Save(next);

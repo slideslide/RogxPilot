@@ -4,7 +4,7 @@ namespace RogxPowerDaemon;
 
 public sealed class DaemonStateSnapshot
 {
-    public string Version { get; set; } = "3.1.0";
+    public string Version { get; set; } = "3.1.1";
     public int Protocol { get; set; } = PilotCommands.Protocol;
     public Guid InstanceId { get; set; }
     public long Revision { get; set; }
@@ -34,6 +34,7 @@ public sealed class DaemonStateSnapshot
     public string WifiSsid { get; set; } = "";
     public bool IsHomeWifi { get; set; } = true;
     public string LocationSource { get; set; } = "";
+    public long? NetworkRevision { get; set; }
     public int HomeSsidCount { get; set; }
     public bool HasEthernet { get; set; }
     public bool ConnectedWifiTrusted { get; set; }
@@ -160,18 +161,18 @@ public sealed class DaemonEngine : IDisposable
     public DaemonEngine(string baseDir)
     {
         _baseDir = baseDir;
-        _control = new PilotControl(Path.Combine(baseDir, "PilotData"), _lock);
+        _configPath = Path.Combine(baseDir, "config.json");
+        _cfg = DaemonConfig.Load(_configPath);
+        _control = new PilotControl(Path.Combine(baseDir, "PilotData"), _lock, _cfg.GetConfiguredHomeSsids());
         _cores = CoreProfile.Load(Path.Combine(baseDir, "PilotData", "cores.json"));
         _efficiency = new Efficiency(Path.Combine(baseDir, "PilotData"));
         _frames = new LiveFrames(baseDir, () => Signal("frames"));
         _control.MarkTask = MarkTask;
         _control.ForgetApp = _efficiency.Forget;
         _control.ClearChart = _history.Clear;
-        _configPath = Path.Combine(baseDir, "config.json");
         _statePath = Path.Combine(baseDir, "state.json");
         _blockFile = Path.Combine(baseDir, "per-core.disabled");
         _blocked = File.Exists(_blockFile);
-        _cfg = DaemonConfig.Load(_configPath);
         _sceneSummaries = SceneSummary.From(_cfg);
         if (!_cfg.HasLocationConfig)
             throw new InvalidDataException("请先配置家庭网络或位置判定模式");
@@ -438,8 +439,9 @@ public sealed class DaemonEngine : IDisposable
             string[] ssids = WifiNative.GetConnectedSsids();
             string ssid = ssids.Length > 0 ? ssids[0] : "";
             bool hasEthernet = _cfg.HomeOnEthernet && WifiNative.HasWiredEthernet();
-            var trustedSsids = _cfg.GetEffectiveHomeSsids(_options.ExtraHomeSsids);
-            var (isHome, locationSource) = _cfg.ResolveLocation(ssids, hasEthernet, _options.LocationMode, _options.ExtraHomeSsids);
+            _control.Commands.ObserveNetworks(ssids);
+            var trustedSsids = _options.HomeNetworks(_cfg.GetConfiguredHomeSsids());
+            var (isHome, locationSource) = _cfg.ResolveLocation(ssids, hasEthernet, _options.LocationMode, _options.ExtraHomeSsids, _options.ExcludedHomeSsids);
             bool wifiTrusted = ssid.Length > 0 && trustedSsids.Contains(ssid, StringComparer.Ordinal);
             int? tabletMode = AtkAcpi.DstsVal(AtkAcpi.IdTabletMode);
             bool lidOpen = _lidOpen;
@@ -718,7 +720,7 @@ public sealed class DaemonEngine : IDisposable
         {
             InstanceId = _control.Commands.InstanceId, Revision = ++_revision,
             ConfigRevision = _control.Commands.ConfigRevision, LastCommand = _control.Commands.Last,
-            Options = _control.Current, Diagnostics = new { ControlReady = false },
+            Options = _control.Current.ForSnapshot(), Diagnostics = new { ControlReady = false },
             UpdatedAt = DateTime.Now, PowerSource = "UNKNOWN", OwnerMode = "Waiting",
             LidKnown = _lidKnown, LidOpen = _lidOpen, IsHomeWifi = false, PollMs = _pollMs,
             Decision = _lidKnown ? "等待供电状态确认，已暂停调节" : "等待开合盖状态确认，已暂停调节"
@@ -853,7 +855,7 @@ public sealed class DaemonEngine : IDisposable
             Energy = _energy,
             History = _history,
             MinutesLeft = _forecast?.MinutesLeft,
-            Options = _options,
+            Options = _options.ForSnapshot(),
             Diagnostics = new {
                 _foreground.BackgroundCritical, _foreground.Fullscreen, ChargeLimit = _lastBatteryLimitSet, Blocked = _blocked,
                 ControlReady = _control.Ready, Runtime = Environment.Version.ToString(),
@@ -881,6 +883,7 @@ public sealed class DaemonEngine : IDisposable
             WifiSsid = ssid,
             IsHomeWifi = isHome,
             LocationSource = locationSource,
+            NetworkRevision = _control.Commands.NetworkRevision,
             HomeSsidCount = homeSsidCount,
             HasEthernet = hasEthernet,
             ConnectedWifiTrusted = wifiTrusted,
@@ -946,7 +949,7 @@ public sealed class DaemonEngine : IDisposable
         if (old.OwnerMode != next.OwnerMode || old.ActiveScenario != next.ActiveScenario || old.Decision != next.Decision ||
             old.LoadTier != next.LoadTier || old.ProfileAccepted != next.ProfileAccepted || old.AppliedCoStatus != next.AppliedCoStatus ||
             old.LocationSource != next.LocationSource || old.ConnectedWifiTrusted != next.ConnectedWifiTrusted ||
-            old.HomeSsidCount != next.HomeSsidCount || old.HasEthernet != next.HasEthernet)
+            old.NetworkRevision != next.NetworkRevision || old.HomeSsidCount != next.HomeSsidCount || old.HasEthernet != next.HasEthernet)
             changes.Add("policy");
         if (old.PowerSource != next.PowerSource || old.BatteryPercent != next.BatteryPercent ||
             !ReferenceEquals(old.Energy, next.Energy) || old.MinutesLeft != next.MinutesLeft) changes.Add("energy");

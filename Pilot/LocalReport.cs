@@ -40,7 +40,11 @@ internal static class LocalReport
             ComputePercent = Readings.Value("ComputeBusyPercent"), VideoPercent = Readings.Value("VideoBusyPercent"),
             ThermalHold = PilotState.GetBool("Diagnostics.ThermalHold"), Tier = Readings.Tier(PilotState.Get("LoadTier")),
             Co = Readings.CoStatus, Ppt = Readings.PptStatus,
-            LocationSource = PilotState.Get("LocationSource", ""),
+            LocationSource = PilotState.Get("LocationSource", "") switch
+            {
+                "manual_home" or "manual_away" or "config_home" or "config_away" or "ethernet" or "wifi" or "away" => PilotState.Get("LocationSource"),
+                _ => ""
+            },
             HomeSsidCount = Readings.Value("HomeSsidCount"),
             Trend = Readings.History(Readings.Node("History")).TakeLast(60).ToArray()
         };

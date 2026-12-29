@@ -25,6 +25,8 @@ internal sealed record PilotOptions
     public bool AdaptiveFrames { get; init; }
     public bool EcoBackground { get; init; }
     public string LocationMode { get; init; } = "auto";
+    public const int MaxExtraNetworks = 16;
+    public HashSet<string> ExcludedHomeSsids { get; init; } = new(StringComparer.Ordinal);
     public HashSet<string> ExtraHomeSsids { get; init; } = new(StringComparer.Ordinal);
     public Dictionary<string, int> SceneBiases { get; init; } = new();
     public Dictionary<string, string> Corrections { get; init; } = new();
@@ -40,24 +42,31 @@ internal sealed record PilotOptions
     {
         var mode = string.IsNullOrEmpty(LocationMode) ? "auto" : LocationMode;
         var extra = ExtraHomeSsids ?? new HashSet<string>(StringComparer.Ordinal);
+        var excluded = ExcludedHomeSsids ?? new HashSet<string>(StringComparer.Ordinal);
         if (Mode is not ("manual" or "auto") || ManualTier is not ("Idle" or "Light" or "Work" or "Compute" or "Graphics") ||
             Bias is < -2 or > 2 || TargetMinutes is < 0 or > 720 || ChargeLimit is not (0 or >= 60 and <= 100) ||
             RefreshHz is not (0 or 60 or 180) || TargetFps is < 30 or > 180 || PlacementApps == null ||
             LearnMode is not ("adaptive" or "observe" or "frozen") || TaskSeries is < 1 or > 3 ||
             PausedApps == null || PausedApps.Count > 256 || PausedApps.Any(id => !ValidApp(id)) || ObserveFrames && AdaptiveFrames ||
-            mode is not ("auto" or "home" or "away") || extra.Count > 16 || extra.Any(s => !ValidSsid(s)) ||
+            mode is not ("auto" or "home" or "away") || extra.Count > MaxExtraNetworks || extra.Any(s => !ValidSsid(s)) ||
+            excluded.Count > 32 || excluded.Any(s => !ValidSsid(s)) || excluded.Overlaps(extra) ||
             SceneBiases == null || Corrections == null || PlacementApps.Count > 64 || Corrections.Count > 256 ||
             SceneBiases.Count > 12) throw new InvalidDataException();
         if (PlacementApps.Any(id => !ValidApp(id)) || Corrections.Any(kv => !ValidApp(kv.Key) || !ValidCategory(kv.Value)) ||
             SceneBiases.Any(kv => !ValidScene(kv.Key) || kv.Value is < -2 or > 2)) throw new InvalidDataException();
         // A clock change can invalidate a temporary release without invalidating the user’s saved settings.
-        var normalized = LocationMode == mode && ExtraHomeSsids != null
+        var normalized = LocationMode == mode && ExtraHomeSsids != null && ExcludedHomeSsids != null
             ? this
-            : this with { LocationMode = mode, ExtraHomeSsids = new HashSet<string>(extra, StringComparer.Ordinal) };
+            : this with { LocationMode = mode, ExtraHomeSsids = extra, ExcludedHomeSsids = excluded };
         return normalized.BoostUntilUtc > DateTime.UtcNow.AddMinutes(60) ? normalized with { BoostUntilUtc = null } : normalized;
     }
 
-    public PilotOptions Merge(JsonElement update)
+    public PilotOptions ForSnapshot() => this with { ExtraHomeSsids = new(), ExcludedHomeSsids = new() };
+
+    public string[] HomeNetworks(string[] baseline) => baseline.Except(ExcludedHomeSsids, StringComparer.Ordinal)
+        .Union(ExtraHomeSsids, StringComparer.Ordinal).ToArray();
+
+    public PilotOptions Merge(JsonElement update, string[] baseline = null)
     {
         var next = this;
         string scene = null, feedback = null, app = null;
@@ -137,10 +146,17 @@ internal sealed record PilotOptions
         if (wifiSsid != null)
         {
             if (!ValidSsid(wifiSsid)) throw new InvalidDataException();
-            next = next with { ExtraHomeSsids = new HashSet<string>(ExtraHomeSsids ?? new(), StringComparer.Ordinal) };
-            if (trustWifi.Value) next.ExtraHomeSsids.Add(wifiSsid);
-            else next.ExtraHomeSsids.Remove(wifiSsid);
-            if (next.ExtraHomeSsids.Count > 16) throw new InvalidDataException();
+            baseline ??= Array.Empty<string>();
+            // Only retain exclusions for the current installation's base list.
+            var removed = new HashSet<string>(ExcludedHomeSsids, StringComparer.Ordinal);
+            removed.IntersectWith(baseline);
+            var added = new HashSet<string>(ExtraHomeSsids, StringComparer.Ordinal);
+            bool configured = baseline.Contains(wifiSsid, StringComparer.Ordinal);
+            if (configured && !trustWifi.Value) removed.Add(wifiSsid);
+            else removed.Remove(wifiSsid);
+            if (!configured && trustWifi.Value) added.Add(wifiSsid);
+            else added.Remove(wifiSsid);
+            next = next with { ExtraHomeSsids = added, ExcludedHomeSsids = removed };
         }
         if (scene != null)
         {
@@ -158,3 +174,6 @@ internal sealed record PilotOptions
         return next.Validate();
     }
 }
+
+internal sealed record NetworkDirectory(bool Ok, Guid InstanceId, long ConfigRevision, long NetworkRevision,
+    string[] Bound, string[] Connected, string[] Restorable, int Slots);

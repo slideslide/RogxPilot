@@ -332,28 +332,4 @@ internal static class Readings
             };
         }
     }
-
-    internal static bool CurrentWifiInExtra
-    {
-        get
-        {
-            string ssid = PilotState.Get("WifiSsid", "");
-            if (ssid.Length == 0 || ssid == "—") return false;
-            return Node("Options.ExtraHomeSsids") is System.Text.Json.Nodes.JsonArray arr &&
-                arr.Any(item => string.Equals(item?.ToString(), ssid, StringComparison.Ordinal));
-        }
-    }
-
-    internal static string WifiTrustLabel
-    {
-        get
-        {
-            if (!Connected) return "等待连接";
-            string ssid = PilotState.Get("WifiSsid", "");
-            if (ssid.Length == 0 || ssid == "—") return "未连接 Wi-Fi";
-            if (PilotState.GetBool("ConnectedWifiTrusted") || PilotState.Get("LocationSource", "") == "wifi")
-                return CurrentWifiInExtra ? "已受信任（运行期）· 点按可移出" : "已由配置绑定 · 使用 home-wifi 管理";
-            return "未信任 · 点按可加入家庭网络";
-        }
-    }
 }
