@@ -1,4 +1,4 @@
-# ROGX Pilot 3.0.1 客户端与验证
+# ROGX Pilot 3.1.0 客户端与验证
 
 ## 入口
 
@@ -10,7 +10,7 @@
 | 桌面组件 | 拖动定位，双击圆盘打开控制中心。右键切换极简、标准、详细，选择月蚀 35% 或光弦 38%，缩放 65–150%。穿透后用托盘菜单恢复。主题、布局、缩放和位置存于当前用户 LocalAppData 下的 RogxPowerDaemon/widget.json |
 | 概览 | 接电看电量、供电与充电上限。离电看整机放电、预测和趋势。通过“查看来源”进入功率域、时间与调度详情 |
 | 运行控制 | 调节离电开盖时的自动、手动、暂停、偏好与限时释放。也可配置目标续航、充电上限、刷新率、目标帧率与帧采集模式 |
-| 场景 | 在家或外出、开盖或合盖、交流或 PD 或电池共 12 格。预览所选场景后提交偏置，固定档场景保存偏好 |
+| 场景 | 在家或外出、开盖或合盖、交流或 PD 或电池共 12 格。预览所选场景后提交偏置。下方“位置判定”卡片支持自动、手动在家或手动外出，并可将当前 Wi-Fi 加入或移出运行期信任列表（配置基线项由 `home-wifi` 管理） |
 | 应用 | 纠正分类，控制后台节能、软调度、学习、任务组、按应用暂停与删除。重复工作应在同一版本、同一应用、同一工作量下计量 |
 | 历史与诊断 | 查看放电历史、逐核请求、CC6、实际版本与异常。清除历史、删除应用样本和逐核回退需独立确认。导出前核对本地报告范围 |
 
@@ -43,10 +43,11 @@ CPU 与 GPU 风扇采用华硕设备 0x00110013、0x00110014 的低 16 位，每
 - TargetMinutes 为 0–720，ChargeLimit 为 0 或 60–100，RefreshHz 为 0、60、180，0 表示自动。TargetFps 为 30–180。Feedback 搭配 AppId 纠正分类。PlacementApp 配合 AllowPlacement 和 SoftPlacement 授权。EcoBackground 限符合条件的当前用户后台 HYPHelper。
 - ObserveFrames 和 AdaptiveFrames 互斥，分别对应只采集与反馈。同时关闭时停用采集。可选依赖 PilotApps/Frames/PresentMon-2.6.1-x64.exe 由 LiveFrames 校验。核对实际显示帧、丢弃、覆盖与采集空窗。
 - Learn 开启后可选 observe、adaptive 或 frozen。TaskSeries 取 1–3。LearningApp 与 PauseLearning 配合使用。Task 单独发送 start、complete 或 cancel。离电开盖并锁定手动档，保持同一任务至少 30 秒。每档至少三份有效样本，低档单位能量下降超过 8% 且时长增加至多 5% 才满足内部选档条件。对外节能结论还需独立留出集。ForgetApp、ClearChart、ResetPerCore 均单独提交。
+- LocationMode 可选 auto、home 或 away，支持单步撤销。HomeWifiSsid 与 TrustWifi 需成对提交，用于增删运行期 `ExtraHomeSsids`（最多 16 个）。来自 `config.json` 基线的 SSID 在 UI 侧显示为配置绑定且禁用移出按钮，由管理员通过 `RogxPowerDaemon.exe home-wifi` 管理。
 
 ## 从启动到一次设置生效
 
-3.0.1 的机型、实测驱动、构建方法、依赖来源及逐组件回退见[安装与恢复](../README.md#安装升级与恢复)。本版为本地构建，未签名。首装使用自动模式、均衡偏好、60 FPS 目标和第一任务组。学习、帧采集、跨 CCD 软调度、后台节能和桌面组件默认关闭。手动档初值为办公。升级读取本机已有选项，控制中心的开关反映当前配置。
+3.1.0 的机型、实测驱动、构建方法、依赖来源及逐组件回退见[安装与恢复](../README.md#安装升级与恢复)。本版为本地构建，未签名。首装使用自动模式、均衡偏好、60 FPS 目标和第一任务组。学习、帧采集、跨 CCD 软调度、后台节能和桌面组件默认关闭。手动档初值为办公。升级读取本机已有选项，控制中心的开关反映当前配置。
 
 ```mermaid
 stateDiagram-v2

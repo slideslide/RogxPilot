@@ -70,7 +70,8 @@ internal sealed class DecisionTrail
         "Learn" or "LearnMode" or "TaskSeries" or "LearningApp" => "学习设置", "Task" => "任务计量",
         "ForgetApp" => "清除应用记录", "AppId" or "PlacementApp" => "应用策略",
         "BoostMinutes" => "限时释放", "Scene" => "场景调整", "ClearChart" => "清除历史",
-        "ResetPerCore" => "逐核回退", "EcoBackground" => "后台节能", "SoftPlacement" => "软调度", _ => "设置变化"
+        "ResetPerCore" => "逐核回退", "EcoBackground" => "后台节能", "SoftPlacement" => "软调度",
+        "LocationMode" => "位置覆写", "HomeWifiSsid" or "TrustWifi" => "家庭网络", _ => "设置变化"
     };
 
     private static string Protection()

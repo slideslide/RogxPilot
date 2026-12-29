@@ -310,4 +310,50 @@ internal static class Readings
         "activity" => "交互活动", "pilot" => "客户端设置", "lid" => "开合盖变化", "source" => "供电切换",
         "frames" => "新一批显示帧", "start" => "服务启动", "resume" => "恢复运行", "timer" => "定时检查", _ => "来源待确认"
     };
+
+    internal static string LocationSourceLabel
+    {
+        get
+        {
+            if (!Connected) return "等待连接";
+            string source = PilotState.Get("LocationSource", "");
+            int count = (int)(Value("HomeSsidCount") ?? 0);
+            string suffix = count > 0 ? $" · 已绑定 {count} 个" : "";
+            return source switch
+            {
+                "manual_home" => "手动在家" + suffix,
+                "manual_away" => "手动外出" + suffix,
+                "config_home" => "配置固定在家",
+                "config_away" => "配置固定外出",
+                "ethernet" => "有线网络视作在家" + suffix,
+                "wifi" => "家庭 Wi-Fi" + suffix,
+                "away" => "未匹配家庭网络 · 外出" + suffix,
+                _ => (PilotState.GetBool("IsHomeWifi") ? "在家" : "外出") + suffix
+            };
+        }
+    }
+
+    internal static bool CurrentWifiInExtra
+    {
+        get
+        {
+            string ssid = PilotState.Get("WifiSsid", "");
+            if (ssid.Length == 0 || ssid == "—") return false;
+            return Node("Options.ExtraHomeSsids") is System.Text.Json.Nodes.JsonArray arr &&
+                arr.Any(item => string.Equals(item?.ToString(), ssid, StringComparison.Ordinal));
+        }
+    }
+
+    internal static string WifiTrustLabel
+    {
+        get
+        {
+            if (!Connected) return "等待连接";
+            string ssid = PilotState.Get("WifiSsid", "");
+            if (ssid.Length == 0 || ssid == "—") return "未连接 Wi-Fi";
+            if (PilotState.GetBool("ConnectedWifiTrusted") || PilotState.Get("LocationSource", "") == "wifi")
+                return CurrentWifiInExtra ? "已受信任（运行期）· 点按可移出" : "已由配置绑定 · 使用 home-wifi 管理";
+            return "未信任 · 点按可加入家庭网络";
+        }
+    }
 }

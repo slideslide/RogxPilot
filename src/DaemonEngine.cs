@@ -4,7 +4,7 @@ namespace RogxPowerDaemon;
 
 public sealed class DaemonStateSnapshot
 {
-    public string Version { get; set; } = "3.0.1";
+    public string Version { get; set; } = "3.1.0";
     public int Protocol { get; set; } = PilotCommands.Protocol;
     public Guid InstanceId { get; set; }
     public long Revision { get; set; }
@@ -33,6 +33,10 @@ public sealed class DaemonStateSnapshot
     public int BatteryPercent { get; set; } = -1;
     public string WifiSsid { get; set; } = "";
     public bool IsHomeWifi { get; set; } = true;
+    public string LocationSource { get; set; } = "";
+    public int HomeSsidCount { get; set; }
+    public bool HasEthernet { get; set; }
+    public bool ConnectedWifiTrusted { get; set; }
     public double? AwaySeconds { get; set; }
     public double? AcIdleSeconds { get; set; }
     public int AcActiveThreads { get; set; }
@@ -169,8 +173,8 @@ public sealed class DaemonEngine : IDisposable
         _blocked = File.Exists(_blockFile);
         _cfg = DaemonConfig.Load(_configPath);
         _sceneSummaries = SceneSummary.From(_cfg);
-        if (string.IsNullOrWhiteSpace(_cfg.HomeWifiSsid) || _cfg.HomeWifiSsid == "YOUR_HOME_SSID")
-            throw new InvalidDataException("请先配置家庭网络");
+        if (!_cfg.HasLocationConfig)
+            throw new InvalidDataException("请先配置家庭网络或位置判定模式");
         _smu = new SmuController(baseDir);
     }
 
@@ -429,8 +433,14 @@ public sealed class DaemonEngine : IDisposable
             }
             int chargerRaw = charger ?? 0;
             string powerSource = !online ? "BAT" : (chargerRaw == 2 ? "PD" : "AC");
-            string ssid = WifiNative.GetConnectedSsid();
-            bool isHome = string.Equals(ssid, _cfg.HomeWifiSsid, StringComparison.Ordinal);
+            long tick = Environment.TickCount64;
+            _options = _control.Commands.GetEffectiveOptions(_boost, DateTime.UtcNow, tick);
+            string[] ssids = WifiNative.GetConnectedSsids();
+            string ssid = ssids.Length > 0 ? ssids[0] : "";
+            bool hasEthernet = _cfg.HomeOnEthernet && WifiNative.HasWiredEthernet();
+            var trustedSsids = _cfg.GetEffectiveHomeSsids(_options.ExtraHomeSsids);
+            var (isHome, locationSource) = _cfg.ResolveLocation(ssids, hasEthernet, _options.LocationMode, _options.ExtraHomeSsids);
+            bool wifiTrusted = ssid.Length > 0 && trustedSsids.Contains(ssid, StringComparer.Ordinal);
             int? tabletMode = AtkAcpi.DstsVal(AtkAcpi.IdTabletMode);
             bool lidOpen = _lidOpen;
 
@@ -447,7 +457,7 @@ public sealed class DaemonEngine : IDisposable
                 if (_awaySinceMs == null)
                 {
                     _awaySinceMs = started;
-                    Logger.Info($"Left Home WiFi (Lid={(lidOpen ? "OPEN" : "CLOSED")}, Power={powerSource}) -> starting {_cfg.AwayLidClosedSleepSeconds}s grace");
+                    Logger.Info($"Left Home location (Source={locationSource}, Lid={(lidOpen ? "OPEN" : "CLOSED")}, Power={powerSource}) -> starting {_cfg.AwayLidClosedSleepSeconds}s grace");
                 }
                 awaySec = (started - _awaySinceMs.Value) / 1000.0;
                 awayConfirmed = awaySec.Value >= _cfg.AwayLidClosedSleepSeconds;
@@ -460,8 +470,6 @@ public sealed class DaemonEngine : IDisposable
                 profile = _cfg.Scenarios[key];
             }
 
-            long tick = Environment.TickCount64;
-            _options = _control.Commands.GetEffectiveOptions(_boost, DateTime.UtcNow, tick);
             _foreground = _activity.Read();
             if (_options.Corrections.TryGetValue(_foreground.AppId, out string category))
                 _foreground = _foreground with { Category = category };
@@ -648,7 +656,7 @@ public sealed class DaemonEngine : IDisposable
 
             if (!_acYielded && _cfg.AwayAcBatteryLimit.HasValue)
             {
-                int targetLimit = (awayConfirmed && online) ? Math.Clamp(_cfg.AwayAcBatteryLimit.Value, 60, 100) : 80;
+                int targetLimit = (awayConfirmed && online) ? Math.Clamp(_cfg.AwayAcBatteryLimit.Value, 60, 100) : Math.Clamp(_cfg.HomeBatteryLimit, 60, 100);
                 if (_options.ChargeLimit != 0) targetLimit = _options.ChargeLimit;
                 if (_lastBatteryLimitSet != targetLimit)
                 {
@@ -678,13 +686,13 @@ public sealed class DaemonEngine : IDisposable
                     Logger.Warn($"Triggering S0 sleep (scenario={key}, away={awaySec:F0}s, power={powerSource}, bat={batPct}%)");
                     _lastSleepTriggerMs = tick;
                     _lastAction = $"TriggerSleep({key})";
-                    WriteSnapshot(ui, lidOpen, powerSource, chargerRaw, batPct, ssid, isHome, awaySec, tabletMode, key, profile);
+                    WriteSnapshot(ui, lidOpen, powerSource, chargerRaw, batPct, ssid, isHome, locationSource, trustedSsids.Length, hasEthernet, wifiTrusted, awaySec, tabletMode, key, profile);
                     PowerNative.SuspendS0();
                     return;
                 }
             }
 
-            WriteSnapshot(ui, lidOpen, powerSource, chargerRaw, batPct, ssid, isHome, awaySec, tabletMode, key, profile);
+            WriteSnapshot(ui, lidOpen, powerSource, chargerRaw, batPct, ssid, isHome, locationSource, trustedSsids.Length, hasEthernet, wifiTrusted, awaySec, tabletMode, key, profile);
         }
     }
 
@@ -829,7 +837,7 @@ public sealed class DaemonEngine : IDisposable
     private void WriteSnapshot(
         (bool Running, int ActiveThreads, int TotalThreads, int Pid) ui,
         bool lidOpen, string powerSource, int chargerRaw, int batPct,
-        string ssid, bool isHome, double? awaySec, int? tabletMode,
+        string ssid, bool isHome, string locationSource, int homeSsidCount, bool hasEthernet, bool wifiTrusted, double? awaySec, int? tabletMode,
         string key, ScenarioProfile p)
     {
         var snap = new DaemonStateSnapshot
@@ -872,6 +880,10 @@ public sealed class DaemonEngine : IDisposable
             BatteryPercent = batPct,
             WifiSsid = ssid,
             IsHomeWifi = isHome,
+            LocationSource = locationSource,
+            HomeSsidCount = homeSsidCount,
+            HasEthernet = hasEthernet,
+            ConnectedWifiTrusted = wifiTrusted,
             AwaySeconds = awaySec.HasValue ? Math.Round(awaySec.Value, 1) : null,
             AcIdleSeconds = _acIdleSinceMs.HasValue ? Math.Round((Environment.TickCount64 - _acIdleSinceMs.Value) / 1000.0, 1) : null,
             AcActiveThreads = ui.ActiveThreads,
@@ -932,7 +944,9 @@ public sealed class DaemonEngine : IDisposable
         var changes = new List<string>();
         if (old.ConfigRevision != next.ConfigRevision) changes.Add("options");
         if (old.OwnerMode != next.OwnerMode || old.ActiveScenario != next.ActiveScenario || old.Decision != next.Decision ||
-            old.LoadTier != next.LoadTier || old.ProfileAccepted != next.ProfileAccepted || old.AppliedCoStatus != next.AppliedCoStatus)
+            old.LoadTier != next.LoadTier || old.ProfileAccepted != next.ProfileAccepted || old.AppliedCoStatus != next.AppliedCoStatus ||
+            old.LocationSource != next.LocationSource || old.ConnectedWifiTrusted != next.ConnectedWifiTrusted ||
+            old.HomeSsidCount != next.HomeSsidCount || old.HasEthernet != next.HasEthernet)
             changes.Add("policy");
         if (old.PowerSource != next.PowerSource || old.BatteryPercent != next.BatteryPercent ||
             !ReferenceEquals(old.Energy, next.Energy) || old.MinutesLeft != next.MinutesLeft) changes.Add("energy");

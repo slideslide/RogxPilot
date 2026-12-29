@@ -170,6 +170,12 @@ internal static class PilotState
           "LidOpen": true,
           "ActiveScenario": "Home_BAT_Open",
           "ActiveScenarioLabel": "家中 · 离电 · 开盖",
+          "WifiSsid": "Preview-Home-5G",
+          "IsHomeWifi": true,
+          "LocationSource": "wifi",
+          "HomeSsidCount": 2,
+          "HasEthernet": false,
+          "ConnectedWifiTrusted": true,
           "Decision": "交互响应 · 离电稳定",
           "Category": "office",
           "OwnerMode": "DaemonOwned",
@@ -199,7 +205,7 @@ internal static class PilotState
             "ChargeLimit": 80, "RefreshHz": 60, "TargetFps": 60,
             "AdaptiveFrames": false, "EcoBackground": false,
             "Learn": false, "LearnMode": "adaptive", "TaskSeries": 1, "PausedApps": [], "ObserveFrames": false,
-            "SoftPlacement": false, "SceneBiases": {}
+            "SoftPlacement": false, "LocationMode": "auto", "ExtraHomeSsids": ["Preview-Home-5G"], "SceneBiases": {}
           },
           "Energy": { "Watts": 8.4, "RemainingWh": 50.3, "FullWh": 64.2, "ChargeWatts": 0 },
           "Sensors": {
@@ -222,7 +228,7 @@ internal static class PilotState
         }
         """) as JsonObject ?? new();
         var now = DateTimeOffset.UtcNow;
-        Data["Version"] = "3.0.1";
+        Data["Version"] = "3.1.0";
         Data["Protocol"] = 2;
         Data["InstanceId"] = Guid.NewGuid().ToString("D");
         Data["ConfigRevision"] = 0L;
@@ -489,6 +495,22 @@ internal static class PilotState
             }
             var options = (Data["Options"]?.Deserialize<PilotOptions>() ?? new()).Merge(change);
             Data["Options"] = JsonSerializer.SerializeToNode(options);
+            if (change.TryGetProperty("LocationMode", out _) || change.TryGetProperty("HomeWifiSsid", out _))
+            {
+                string ssid = Get("WifiSsid", "");
+                bool hasSsid = ssid.Length > 0 && ssid != "—";
+                bool trusted = hasSsid && options.ExtraHomeSsids.Contains(ssid);
+                Data["ConnectedWifiTrusted"] = trusted;
+                Data["HomeSsidCount"] = 1 + options.ExtraHomeSsids.Count;
+                var (home, source) = options.LocationMode switch
+                {
+                    "home" => (true, "manual_home"),
+                    "away" => (false, "manual_away"),
+                    _ => trusted ? (true, "wifi") : (false, "away")
+                };
+                Data["IsHomeWifi"] = home;
+                Data["LocationSource"] = source;
+            }
             Data["Category"] = options.Corrections.GetValueOrDefault(Get("AppId"), "office");
             bool allowed = options.Learn && options.Mode == "manual" && options.Enabled && options.LearnMode != "frozen" &&
                 !Readings.AppPaused && Readings.BatteryMode && GetBool("LidOpen") && Readings.Battery > 20 &&

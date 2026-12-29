@@ -789,6 +789,32 @@ internal static class Inspect
         Check(PilotState.Trail.Entries[^1].Source.StartsWith("设置变化"), "an expired boost cannot repeat a prior command label");
         PilotState.Notify("");
         Check(!sceneUndo.Enabled, "foreign edit invalidates scene undo");
+        // v3.1 location mode, runtime Wi-Fi trust toggle, undo and trail checks.
+        Click("手动设为外出");
+        Check(PilotState.Get("Options.LocationMode") == "away" && PilotState.Get("LocationSource") == "manual_away" &&
+            !PilotState.GetBool("IsHomeWifi"), "manual away location override");
+        PilotState.Trail.Observe();
+        Check(PilotState.Trail.Entries[^1].Source.Contains("位置覆写"), "trail records location override");
+        var locUndo = PilotState.Undo.Get()!;
+        Check(locUndo?.Description == "自动位置判定", "undo captures LocationMode");
+        Check(PilotState.RestoreSetting(locUndo!).GetAwaiter().GetResult() == null &&
+            PilotState.Get("Options.LocationMode") == "auto" && PilotState.Get("LocationSource") == "wifi", "undo restores auto location");
+        var wifiBtn = Symbol("将当前 Wi-Fi 加入或移出运行期家庭网络（配置项请用 home-wifi 管理）");
+        Check(wifiBtn.Enabled && PilotState.GetBool("ConnectedWifiTrusted") && PilotState.GetInt("HomeSsidCount") == 2, "runtime Wi-Fi initially trusted");
+        wifiBtn.PerformClick();
+        Check(!PilotState.GetBool("ConnectedWifiTrusted") && PilotState.GetInt("HomeSsidCount") == 1 &&
+            PilotState.Get("LocationSource") == "away" && !PilotState.GetBool("IsHomeWifi"), "untrust runtime Wi-Fi");
+        PilotState.Trail.Observe();
+        Check(PilotState.Trail.Entries[^1].Source.Contains("家庭网络"), "trail records Wi-Fi trust");
+        wifiBtn.PerformClick();
+        Check(PilotState.GetBool("ConnectedWifiTrusted") && PilotState.GetInt("HomeSsidCount") == 2 &&
+            PilotState.Get("LocationSource") == "wifi", "re-trust runtime Wi-Fi");
+        Visible(form).OfType<FlowLayoutPanel>().First(p => p.AutoScroll).ScrollControlIntoView(wifiBtn);
+        Pump(form);
+        Snap(form, "location");
+        ((JsonArray)PilotState.Data["Options"]!["ExtraHomeSsids"]!).Clear();
+        PilotState.Notify("");
+        Check(!wifiBtn.Enabled && Readings.WifiTrustLabel.Contains("home-wifi"), "baseline config SSID disables runtime remove button");
         PilotState.InitializePreview();
         form.SelectPage(1);
         Click("性能优先");
@@ -966,9 +992,12 @@ internal static class Inspect
         data["Diagnostics"]!["ProbeVersion"] = "do-not-export";
         data["AppliedCoStatus"] = "do-not-export";
         data["History"]![0]!["Tier"] = "do-not-export";
+        data["WifiSsid"] = "SECRET-SSID-DO-NOT-EXPORT";
         byte[] bytes = LocalReport.Create();
-        Check(bytes.Length < 65536 && !System.Text.Encoding.UTF8.GetString(bytes).Contains("do-not-export"), "white list report");
+        string exportedText = System.Text.Encoding.UTF8.GetString(bytes);
+        Check(bytes.Length < 65536 && !exportedText.Contains("do-not-export") && !exportedText.Contains("SECRET-SSID-DO-NOT-EXPORT"), "white list report excludes secrets and SSID");
         var exported = JsonNode.Parse(bytes)!;
+        Check(exported["LocationSource"]!.ToString() == "wifi" && exported["HomeSsidCount"]!.GetValue<int>() == 2, "location summary in diagnostic export");
         Check(exported["Trend"]!.AsArray().Count == 28 && exported["Channel"]!.ToString() == "simulation", "trend count and simulation channel");
         Check(exported["SlowLimitW"]!.GetValue<double>() == 15 && exported["FastLimitW"]!.GetValue<double>() == 22, "limits in diagnostic export");
         File.WriteAllBytes(Path.Combine(path, "synthetic-report.json"), bytes);

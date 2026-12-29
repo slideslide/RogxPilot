@@ -10,8 +10,8 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>false</SelfContained>
     <AssemblyName>RogxPowerDaemon</AssemblyName>
-    <FileVersion>3.0.1</FileVersion>
-    <InformationalVersion>3.0.1</InformationalVersion>
+    <FileVersion>3.1.0</FileVersion>
+    <InformationalVersion>3.1.0</InformationalVersion>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../modules/Efficiency.cs;../modules/Endurance.cs" />

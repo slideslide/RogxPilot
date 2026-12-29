@@ -9,7 +9,7 @@
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>false</SelfContained>
     <RollForward>Major</RollForward>
-    <Version>3.0.1</Version>
+    <Version>3.1.0</Version>
     <RootNamespace>RogxPowerDaemon</RootNamespace>
     <StartupObject>RogxPowerDaemon.Inspect</StartupObject>
   </PropertyGroup>

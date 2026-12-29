@@ -1,3 +1,4 @@
+using System.Net.NetworkInformation;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Runtime.Loader;
@@ -346,8 +347,17 @@ public static class PowerNative
     private static readonly Guid SubSleep = new("238c9fa8-0aad-41ed-83f4-97be242c8f20");
     private static readonly Guid SettingStandbyIdle = new("29f6c1db-86da-48c5-9fdb-f2b67b1f44da");
 
+    private static readonly Guid BalancedScheme = new(DaemonConfig.DefaultBalancedSchemeGuid);
+    private static readonly HashSet<Guid> MissingSchemesWarned = new();
+
     [DllImport("powrprof.dll", SetLastError = true)]
     private static extern uint PowerSetActiveScheme(IntPtr userRootPowerKey, ref Guid schemeGuid);
+
+    [DllImport("powrprof.dll", SetLastError = true)]
+    private static extern uint PowerGetActiveScheme(IntPtr userRootPowerKey, out IntPtr activePolicyGuid);
+
+    [DllImport("kernel32.dll")]
+    private static extern IntPtr LocalFree(IntPtr hMem);
 
     [DllImport("powrprof.dll", SetLastError = true)]
     private static extern uint PowerWriteACValueIndex(
@@ -440,13 +450,53 @@ public static class PowerNative
         public int BatteryFullLifeTime;
     }
 
+    private static Guid? TryGetActiveScheme()
+    {
+        IntPtr ptr = IntPtr.Zero;
+        try
+        {
+            if (PowerGetActiveScheme(IntPtr.Zero, out ptr) == 0 && ptr != IntPtr.Zero)
+                return Marshal.PtrToStructure<Guid>(ptr);
+        }
+        catch { }
+        finally
+        {
+            if (ptr != IntPtr.Zero) LocalFree(ptr);
+        }
+        return null;
+    }
+
     public static bool ApplyProfile(ScenarioProfile p, bool isBattery, bool tierOnly)
     {
-        if (!Guid.TryParse(p.PowerSchemeGuid, out Guid scheme))
+        Guid scheme = BalancedScheme;
+        if (!string.IsNullOrWhiteSpace(p.PowerSchemeGuid))
         {
-            Logger.Warn($"Invalid PowerSchemeGuid: {p.PowerSchemeGuid}");
-            return false;
+            if (!Guid.TryParse(p.PowerSchemeGuid, out scheme))
+            {
+                Logger.Warn($"Invalid PowerSchemeGuid: {p.PowerSchemeGuid}");
+                return false;
+            }
         }
+
+        uint res = PowerSetActiveScheme(IntPtr.Zero, ref scheme);
+        if (res == 2 && scheme != BalancedScheme)
+        {
+            if (MissingSchemesWarned.Add(scheme))
+                Logger.Warn($"Power scheme {scheme} not found on this machine; falling back to Balanced.");
+            scheme = BalancedScheme;
+            res = PowerSetActiveScheme(IntPtr.Zero, ref scheme);
+        }
+        if (res == 2)
+        {
+            var current = TryGetActiveScheme();
+            if (current.HasValue)
+            {
+                scheme = current.Value;
+                res = 0;
+            }
+        }
+        if (res != 0) Logger.Warn($"PowerSetActiveScheme({scheme}) failed: {res}");
+
         bool ok = true;
         void Write(Guid sub, Guid setting, int value)
         {
@@ -464,9 +514,6 @@ public static class PowerNative
             Write(SubSleep, SettingStandbyIdle, Math.Max(0, p.StandbyIdleSec));
         }
         Write(SubProcessor, SettingEpp, Math.Clamp(p.Epp, 0, 100));
-
-        uint res = PowerSetActiveScheme(IntPtr.Zero, ref scheme);
-        if (res != 0) Logger.Warn($"PowerSetActiveScheme({scheme}) failed: {res}");
 
         if (!tierOnly && Guid.TryParse(p.OverlayGuid, out Guid overlay))
         {
@@ -534,16 +581,18 @@ public static class WifiNative
         public Dot11Ssid Dot11Ssid;
     }
 
-    public static string GetConnectedSsid()
+    public static string[] GetConnectedSsids()
     {
         IntPtr handle = IntPtr.Zero;
         IntPtr listPtr = IntPtr.Zero;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var results = new List<string>();
         try
         {
             if (WlanOpenHandle(2, IntPtr.Zero, out _, out handle) != 0)
-                return "";
+                return Array.Empty<string>();
             if (WlanEnumInterfaces(handle, IntPtr.Zero, out listPtr) != 0 || listPtr == IntPtr.Zero)
-                return "";
+                return Array.Empty<string>();
             int count = Marshal.ReadInt32(listPtr, 0);
             int infoSize = Marshal.SizeOf<WlanInterfaceInfo>();
             IntPtr cur = IntPtr.Add(listPtr, 8);
@@ -559,9 +608,11 @@ public static class WifiNative
                     if (WlanQueryInterface(handle, ref g, WLAN_INTF_OPCODE_CURRENT_CONNECTION, IntPtr.Zero, out _, out attrPtr, out _) == 0 && attrPtr != IntPtr.Zero)
                     {
                         var attr = Marshal.PtrToStructure<WlanConnectionAttributes>(attrPtr);
-                        if (attr.Dot11Ssid.SsidLength > 0 && attr.Dot11Ssid.SsidLength <= 32)
-                            return System.Text.Encoding.UTF8.GetString(attr.Dot11Ssid.Ssid, 0, (int)attr.Dot11Ssid.SsidLength);
-                        return attr.ProfileName ?? "";
+                        string ssid = attr.Dot11Ssid.SsidLength > 0 && attr.Dot11Ssid.SsidLength <= 32
+                            ? System.Text.Encoding.UTF8.GetString(attr.Dot11Ssid.Ssid, 0, (int)attr.Dot11Ssid.SsidLength)
+                            : attr.ProfileName ?? "";
+                        if (!string.IsNullOrEmpty(ssid) && seen.Add(ssid))
+                            results.Add(ssid);
                     }
                 }
                 finally
@@ -569,16 +620,51 @@ public static class WifiNative
                     if (attrPtr != IntPtr.Zero) WlanFreeMemory(attrPtr);
                 }
             }
-            return "";
+            return results.ToArray();
         }
         catch
         {
-            return "";
+            return Array.Empty<string>();
         }
         finally
         {
             if (listPtr != IntPtr.Zero) WlanFreeMemory(listPtr);
             if (handle != IntPtr.Zero) WlanCloseHandle(handle, IntPtr.Zero);
         }
+    }
+
+    public static string GetConnectedSsid() => GetConnectedSsids().FirstOrDefault() ?? "";
+
+    public static bool HasWiredEthernet()
+    {
+        try
+        {
+            foreach (var nic in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (nic.OperationalStatus != OperationalStatus.Up) continue;
+                if (IsPhysicalEthernet(nic.NetworkInterfaceType, nic.Name, nic.Description))
+                    return true;
+            }
+        }
+        catch { }
+        return false;
+    }
+
+    internal static bool IsPhysicalEthernet(NetworkInterfaceType type, string? name, string? description)
+    {
+        if (type is not (NetworkInterfaceType.Ethernet or NetworkInterfaceType.GigabitEthernet or NetworkInterfaceType.FastEthernetT or NetworkInterfaceType.Ethernet3Megabit))
+            return false;
+        string combined = $"{name} {description}";
+        string[] virtualTokens =
+        {
+            "virtual", "hyper-v", "vethernet", "wsl", "vmware", "virtualbox", "vbox",
+            "vpn", "wintun", "wireguard", "tailscale", "zerotier", "tap-", "tap ", "tun ",
+            "bluetooth", "loopback", "npcap", "miniport", "pseudo", "teredo", "isatap",
+            "cisco anyconnect", "openconnect", "sing-box", "clash", "mihomo", "hamachi"
+        };
+        foreach (string token in virtualTokens)
+            if (combined.Contains(token, StringComparison.OrdinalIgnoreCase))
+                return false;
+        return true;
     }
 }

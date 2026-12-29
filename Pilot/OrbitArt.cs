@@ -8,7 +8,7 @@ internal enum OrbitGlyph
 {
     Leaf, Waves, Bolt, Sliders, Timer, Close, Moon, Battery, Grid, Graph, Apps, Cpu,
     History, Auto, Pause, Screen, Check, Back, Pin, More, Power, Play, Clock, Eye,
-    Reset, Keyboard, Home, Gear, Chart, Sun, Manual, Cancel, Refresh, Info, Usb, Trash, Forward
+    Reset, Keyboard, Home, Gear, Chart, Sun, Manual, Cancel, Refresh, Info, Usb, Trash, Forward, Wifi
 }
 
 internal static class OrbitArt
@@ -293,6 +293,12 @@ internal static class OrbitArt
                 g.DrawArc(pen,-11,-11,22,22,195,255); g.DrawLines(pen,new[] {new PointF(9,-11),new PointF(12,-4),new PointF(4,-5)}); break;
             case OrbitGlyph.Info:
                 g.DrawEllipse(pen,-12,-12,24,24); g.DrawLine(pen,0,-1,0,7); Dot(g,new PointF(0,-6),1,color); break;
+            case OrbitGlyph.Wifi:
+                g.DrawArc(pen, -13, -7, 26, 26, 215, 110);
+                g.DrawArc(pen, -8, -2, 16, 16, 215, 110);
+                g.DrawArc(pen, -3, 3, 6, 6, 215, 110);
+                Dot(g, new PointF(0, 9), 1.4f, color);
+                break;
         }
         g.Restore(state);
     }

@@ -26,6 +26,9 @@ internal static class Preflight
         bool atk = target && AtkAcpi.DstsVal(AtkAcpi.IdChargerMode).HasValue;
         bool pawn = ScmNative.GetServiceState("PawnIO") == ScmNative.SERVICE_RUNNING;
         bool configured = false, validOptions = false, assigned = false, frames = false;
+        int homeSsidCount = 0;
+        string locationMode = "wifi";
+        bool homeOnEthernet = false;
         string zen = null;
         var issues = new List<string>();
         void InspectFile(string name, Action read)
@@ -39,7 +42,10 @@ internal static class Preflight
         InspectFile("config", () =>
         {
             var cfg = DaemonConfig.Load(Path.Combine(directory, "config.json"));
-            configured = !string.IsNullOrWhiteSpace(cfg.HomeWifiSsid) && cfg.HomeWifiSsid != "YOUR_HOME_SSID";
+            configured = cfg.HasLocationConfig;
+            homeSsidCount = cfg.GetConfiguredHomeSsids().Length;
+            locationMode = cfg.HomeLocationMode;
+            homeOnEthernet = cfg.HomeOnEthernet;
         });
         InspectFile("options", () =>
         {
@@ -57,7 +63,8 @@ internal static class Preflight
             TargetGz302Ea = target, Windows = Environment.OSVersion.Version.ToString(),
             Architecture = RuntimeInformation.ProcessArchitecture.ToString(), Runtime = Environment.Version.ToString(),
             Administrator = admin, AtkAcpi = atk, PawnIoRunning = pawn, ZenStates = zen, PresentMonOptional = frames,
-            ConfigReady = configured, OperatorAssigned = assigned, OptionsValid = validOptions, ReadyToInstall = ready, Issues = issues
+            ConfigReady = configured, OperatorAssigned = assigned, OptionsValid = validOptions, ReadyToInstall = ready,
+            HomeLocationMode = locationMode, HomeSsidCount = homeSsidCount, HomeOnEthernet = homeOnEthernet, Issues = issues
         }));
         return ready;
     }

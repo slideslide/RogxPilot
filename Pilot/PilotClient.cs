@@ -53,6 +53,8 @@ internal static class PilotClient
         if (Has("ClearChart")) return new(null, "已清除放电历史");
         if (Has("Task")) return new(null, "已处理计量请求 · 详见应用策略");
         if (Has("ResetPerCore")) return new(null, "已请求逐核回退 · 详见诊断");
+        if (Has("LocationMode")) return new(null, "位置判定模式已更新");
+        if (Has("HomeWifiSsid") && Has("TrustWifi")) return new(null, "运行期家庭 Wi-Fi 列表已更新");
         if (state["OwnerMode"]?.ToString() == "AcActive") return new(null, "已保存 · 当前由奥创管理");
         if (state["OwnerMode"]?.ToString() != "DaemonOwned") return new(null, "已保存 · 等待控制权确认");
         if (Has("RefreshHz")) return new(null, "设置已保存 · 等待显示器确认");

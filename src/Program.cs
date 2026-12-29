@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text.Json;
 using Microsoft.Win32;
 
@@ -18,7 +19,8 @@ internal static class Program
         string cmd = args.Length > 0 ? args[0].ToLowerInvariant() : "status";
         try
         {
-            if (args.Length > (cmd == "preflight" ? 2 : 1)) return Usage();
+            int maxArgs = cmd switch { "preflight" => 2, "set-operator" => 2, "home-wifi" => 3, _ => 1 };
+            if (args.Length > maxArgs) return Usage();
             switch (cmd)
             {
                 case "status":
@@ -38,8 +40,12 @@ internal static class Program
                 case "init-config":
                     if (File.Exists(ConfigPath)) return Fail("配置已存在，已保留原文件。");
                     DaemonConfig.LoadOrCreate(ConfigPath);
-                    Console.WriteLine("已生成 config.json 示例。设置家庭网络并审核场景后再安装。");
+                    Console.WriteLine("已生成 config.json 示例。可用 home-wifi add 添加家庭网络，并运行 set-operator 指定操作用户。");
                     return 0;
+                case "home-wifi":
+                    return ManageHomeWifi(args.Skip(1).ToArray());
+                case "set-operator":
+                    return SetOperator(args.Length == 2 ? args[1] : null);
                 case "apply-once":
                     return Fail("单次执行缺少开合盖通知和持续保护。请由 Windows 服务应用场景。");
                 case "install":
@@ -79,8 +85,93 @@ internal static class Program
 
     private static int Usage()
     {
-        Console.WriteLine("RogxPowerDaemon [status|preflight [directory]|init-config|probe|reclaim-ac|restore-ac|install|uninstall]");
+        Console.WriteLine("RogxPowerDaemon [status|preflight [directory]|init-config|home-wifi [list|add [ssid]|remove <ssid>|mode <wifi|always_home|always_away>|ethernet <on|off>]|set-operator [sid]|probe|reclaim-ac|restore-ac|install|uninstall]");
         return 2;
+    }
+
+    private static int ManageHomeWifi(string[] args)
+    {
+        var cfg = File.Exists(ConfigPath) ? DaemonConfig.Load(ConfigPath) : DaemonConfig.LoadOrCreate(ConfigPath);
+        string action = args.Length > 0 ? args[0].ToLowerInvariant() : "list";
+        switch (action)
+        {
+            case "list":
+                var list = cfg.GetConfiguredHomeSsids();
+                Console.WriteLine($"LocationMode={cfg.HomeLocationMode} HomeOnEthernet={cfg.HomeOnEthernet} HomeBatteryLimit={cfg.HomeBatteryLimit}% HomeSsidCount={list.Length}");
+                foreach (string s in list) Console.WriteLine($"  - {s}");
+                return 0;
+            case "add":
+                string toAdd = args.Length >= 2 ? args[1] : WifiNative.GetConnectedSsid();
+                if (!DaemonConfig.IsValidSsid(toAdd)) return Fail("未检测到有效的 Wi-Fi 名称，或名称不合法（UTF-8 1–32 字节且不含控制字符）。");
+                var existing = cfg.GetConfiguredHomeSsids().ToList();
+                if (existing.Contains(toAdd, StringComparer.Ordinal))
+                {
+                    Console.WriteLine("该 Wi-Fi 已在家庭网络列表中。");
+                    return 0;
+                }
+                if (existing.Count >= DaemonConfig.MaxHomeSsids) return Fail($"家庭网络数量已达上限（{DaemonConfig.MaxHomeSsids}）。");
+                if (!DaemonConfig.IsValidSsid(cfg.HomeWifiSsid))
+                {
+                    cfg.HomeWifiSsid = toAdd;
+                    cfg.HomeWifiSsids = existing.Where(s => !string.Equals(s, toAdd, StringComparison.Ordinal)).ToArray();
+                }
+                else
+                {
+                    existing.Add(toAdd);
+                    cfg.HomeWifiSsids = existing.Where(s => !string.Equals(s, cfg.HomeWifiSsid, StringComparison.Ordinal)).ToArray();
+                }
+                DaemonConfig.Save(ConfigPath, cfg);
+                Console.WriteLine($"已添加家庭 Wi-Fi，共绑定 {cfg.GetConfiguredHomeSsids().Length} 个。重启服务后生效。");
+                return 0;
+            case "remove":
+                if (args.Length < 2) return Usage();
+                string toRemove = args[1];
+                var remaining = cfg.GetConfiguredHomeSsids().Where(s => !string.Equals(s, toRemove, StringComparison.Ordinal)).ToArray();
+                cfg.HomeWifiSsid = remaining.Length > 0 ? remaining[0] : "";
+                cfg.HomeWifiSsids = remaining.Skip(1).ToArray();
+                DaemonConfig.Save(ConfigPath, cfg);
+                Console.WriteLine($"已更新家庭 Wi-Fi 列表，当前共绑定 {remaining.Length} 个。重启服务后生效。");
+                return 0;
+            case "mode":
+                if (args.Length < 2 || args[1] is not ("wifi" or "always_home" or "always_away"))
+                    return Fail("模式仅支持 wifi、always_home 或 always_away。");
+                cfg.HomeLocationMode = args[1];
+                DaemonConfig.Save(ConfigPath, cfg);
+                Console.WriteLine($"已将位置判定模式设为 {cfg.HomeLocationMode}。重启服务后生效。");
+                return 0;
+            case "ethernet":
+                if (args.Length < 2 || args[1] is not ("on" or "off"))
+                    return Fail("参数仅支持 on 或 off。");
+                cfg.HomeOnEthernet = args[1] == "on";
+                DaemonConfig.Save(ConfigPath, cfg);
+                Console.WriteLine($"有线网卡视作在家已设为 {(cfg.HomeOnEthernet ? "开启" : "关闭")}。重启服务后生效。");
+                return 0;
+            default:
+                return Usage();
+        }
+    }
+
+    private static int SetOperator(string? sidArg)
+    {
+        SecurityIdentifier sid;
+        if (!string.IsNullOrWhiteSpace(sidArg))
+        {
+            sid = new SecurityIdentifier(sidArg.Trim());
+        }
+        else
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            sid = identity.User ?? throw new InvalidDataException("无法获取当前用户 SID");
+        }
+        if (!sid.IsAccountSid()) return Fail("请提供有效的交互用户账户 SID，不能使用系统或匿名账户。");
+        string dir = Path.Combine(Root, "PilotData");
+        Directory.CreateDirectory(dir);
+        string path = Path.Combine(dir, "operator.sid");
+        string tmp = path + ".tmp";
+        File.WriteAllText(tmp, sid.Value);
+        File.Move(tmp, path, true);
+        Console.WriteLine($"已写入操作用户 SID：{sid.Value}");
+        return 0;
     }
 
     private static int Probe(DaemonConfig cfg)
@@ -91,10 +182,12 @@ internal static class Program
         int? cf = AtkAcpi.DstsVal(AtkAcpi.IdCpuFanRpm);
         int? gf = AtkAcpi.DstsVal(AtkAcpi.IdGpuFanRpm);
         int? tab = AtkAcpi.DstsVal(AtkAcpi.IdTabletMode);
-        bool atHome = WifiNative.GetConnectedSsid() == cfg.HomeWifiSsid;
+        var ssids = WifiNative.GetConnectedSsids();
+        bool eth = WifiNative.HasWiredEthernet();
+        var (atHome, locSource) = cfg.ResolveLocation(ssids, eth);
         var ac = new ArmouryCrateManager();
         var ui = ac.ProbeUiState(cfg.AcActiveMinRunningThreads);
-        Console.WriteLine($"Online={online} Battery={pct}% ChargerMode={chg} Home={atHome} CpuTemp={temp}C Fans={cf}/{gf}(x100) TabletMode={tab}");
+        Console.WriteLine($"Online={online} Battery={pct}% ChargerMode={chg} Home={atHome}({locSource}) Eth={eth} HomeSsidCount={cfg.GetConfiguredHomeSsids().Length} CpuTemp={temp}C Fans={cf}/{gf}(x100) TabletMode={tab}");
         Console.WriteLine($"ArmouryCrate UI: active={ui.Running} threads={ui.ActiveThreads}/{ui.TotalThreads} pid={ui.Pid}");
         foreach (var kv in ac.GetServiceStates(cfg)) Console.WriteLine($"  SVC {kv.Key}: {kv.Value}");
         if (ScmNative.GetServiceState(Name) == ScmNative.SERVICE_RUNNING)

@@ -383,6 +383,109 @@ Assert(brain.Update(g with {NowMs=15000},LoadTier.Work,60,false).Suggested==Load
 Assert(brain.Update(g with {Battery=15},LoadTier.Work,60,false).Suggested==LoadTier.Work,"low charge guard");
 Assert(brain.Update(g with {Owned=false},LoadTier.Work,60,false).Suggested==LoadTier.Work,"AC UI guard");
 Assert(brain.Update(g with {Activity=a with {BackgroundCritical=true}},LoadTier.Work,60,false).Suggested==LoadTier.Work,"critical guard");
+
+// v3.1 portability: multi-SSID, location precedence, ethernet filter, portable defaults, legacy options.
+Assert(!DaemonConfig.IsValidSsid("") && !DaemonConfig.IsValidSsid("   ") && !DaemonConfig.IsValidSsid(DaemonConfig.PlaceholderSsid), "reject empty/placeholder SSID");
+Assert(!DaemonConfig.IsValidSsid("bad\nssid") && !DaemonConfig.IsValidSsid("bad\0ssid"), "reject control-char SSID");
+Assert(!DaemonConfig.IsValidSsid(new string('A', 33)) && !DaemonConfig.IsValidSsid(new string('家', 11)), "reject >32 UTF-8 byte SSID");
+Assert(DaemonConfig.IsValidSsid(new string('A', 32)) && DaemonConfig.IsValidSsid(new string('家', 10)), "accept <=32 UTF-8 byte SSID");
+Assert(!DaemonConfig.BuildDefaultScenarios().Values.Any(p => p.PowerSchemeGuid == "47b0cf35-657d-4da7-853b-5e02f467ba42"), "no machine-specific scheme guid in defaults");
+var locCfg = new DaemonConfig { HomeWifiSsid = "Home-A", HomeWifiSsids = new[] { "Home-B", "Home-A", "home-a" } };
+Assert(locCfg.GetConfiguredHomeSsids().SequenceEqual(new[] { "Home-A", "Home-B", "home-a" }), "ordinal dedup configured SSIDs");
+Assert(locCfg.GetEffectiveHomeSsids(new[] { "Home-B", "Office-C" }).SequenceEqual(new[] { "Home-A", "Home-B", "home-a", "Office-C" }), "merge effective SSIDs");
+Assert(locCfg.ResolveLocation(new[] { "Other", "Home-B" }, false) == (true, "wifi"), "match any connected SSID");
+Assert(locCfg.ResolveLocation(new[] { "Other" }, false) == (false, "away"), "unmatched SSID is away");
+Assert(locCfg.ResolveLocation(new[] { "Guest" }, false, "auto", new[] { "Guest" }) == (true, "wifi"), "runtime extra SSID matches");
+Assert(locCfg.ResolveLocation(new[] { "Other" }, true, "auto") == (false, "away"), "ethernet ignored when disabled");
+locCfg.HomeOnEthernet = true;
+Assert(locCfg.ResolveLocation(new[] { "Other" }, true, "auto") == (true, "ethernet"), "ethernet counts as home when enabled");
+locCfg.HomeLocationMode = "always_home";
+Assert(locCfg.ResolveLocation(Array.Empty<string>(), false, "auto") == (true, "config_home"), "config always_home");
+locCfg.HomeLocationMode = "always_away";
+Assert(locCfg.ResolveLocation(new[] { "Home-A" }, true, "auto") == (false, "config_away"), "config always_away");
+Assert(locCfg.ResolveLocation(Array.Empty<string>(), false, "home") == (true, "manual_home"), "override home beats config away");
+Assert(locCfg.ResolveLocation(new[] { "Home-A" }, true, "away") == (false, "manual_away"), "override away beats wifi/ethernet");
+Assert(new DaemonConfig { HomeWifiSsid = "" }.HasLocationConfig == false, "empty default has no location config");
+Assert(new DaemonConfig { HomeOnEthernet = true }.HasLocationConfig == true, "ethernet enables location config");
+Assert(new DaemonConfig { HomeLocationMode = "always_away" }.HasLocationConfig == true, "always_away enables location config");
+Assert(WifiNative.IsPhysicalEthernet(System.Net.NetworkInformation.NetworkInterfaceType.GigabitEthernet, "Ethernet", "Realtek PCIe 2.5GbE Family Controller"), "accept physical NIC");
+foreach (var (name, desc) in new[]
+{
+    ("vEthernet (WSL)", "Hyper-V Virtual Ethernet Adapter"),
+    ("Tailscale", "Tailscale Tunnel"),
+    ("Clash", "Meta Tunnel WinTun"),
+    ("VMware Network Adapter VMnet8", "VMware Virtual Ethernet Adapter"),
+    ("Ethernet 2", "TAP-Windows Adapter V9"),
+    ("Bluetooth Network Connection", "Bluetooth Device (Personal Area Network)"),
+    ("Mihomo", "mihomo virtual interface"),
+    ("ZeroTier", "ZeroTier One Virtual Port")
+})
+    Assert(!WifiNative.IsPhysicalEthernet(System.Net.NetworkInformation.NetworkInterfaceType.Ethernet, name, desc), "filter virtual NIC: " + name);
+var v31Path = Path.Combine(Path.GetTempPath(), $"pilot-v31-{Guid.NewGuid():N}.json");
+try
+{
+    var valid31 = new DaemonConfig
+    {
+        HomeWifiSsid = "Home-5G",
+        HomeWifiSsids = new[] { "Studio-5G", "Home-5G" },
+        HomeLocationMode = "wifi",
+        HomeOnEthernet = true,
+        HomeBatteryLimit = 85,
+        AwayAcBatteryLimit = 95,
+        BatteryBrightnessCap = 0
+    };
+    valid31.Scenarios["Home_BAT_Open"].PowerSchemeGuid = "";
+    File.WriteAllText(v31Path, System.Text.Json.JsonSerializer.Serialize(valid31));
+    var reloaded31 = DaemonConfig.Load(v31Path);
+    Assert(reloaded31.HomeWifiSsids.SequenceEqual(new[] { "Studio-5G", "Home-5G" }) && reloaded31.BatteryBrightnessCap == 0 && reloaded31.HomeBatteryLimit == 85, "reload v3.1 config");
+    void RejectCfg(DaemonConfig c, string label)
+    {
+        File.WriteAllText(v31Path, System.Text.Json.JsonSerializer.Serialize(c));
+        bool rejected = false;
+        try { DaemonConfig.Load(v31Path); }
+        catch (InvalidDataException) { rejected = true; }
+        Assert(rejected, label);
+    }
+    var badLoc = new DaemonConfig { HomeLocationMode = "gps" };
+    RejectCfg(badLoc, "reject bad HomeLocationMode");
+    RejectCfg(new DaemonConfig { HomeBatteryLimit = 59 }, "reject HomeBatteryLimit < 60");
+    RejectCfg(new DaemonConfig { AwayAcBatteryLimit = 50 }, "reject AwayAcBatteryLimit < 60");
+    RejectCfg(new DaemonConfig { BatteryBrightnessCap = 101 }, "reject BatteryBrightnessCap > 100");
+    RejectCfg(new DaemonConfig { HomeWifiSsids = new[] { DaemonConfig.PlaceholderSsid } }, "reject placeholder in HomeWifiSsids");
+    RejectCfg(new DaemonConfig { HomeWifiSsid = "S0", HomeWifiSsids = Enumerable.Range(1, DaemonConfig.MaxHomeSsids).Select(i => $"S{i}").ToArray() }, "reject >MaxHomeSsids total");
+}
+finally { File.Delete(v31Path); }
+var legacyOpts = System.Text.Json.JsonSerializer.Deserialize<PilotOptions>("""{"Mode":"auto","Bias":0}""")!.Validate();
+Assert(legacyOpts.LocationMode == "auto" && legacyOpts.ExtraHomeSsids != null && legacyOpts.ExtraHomeSsids.Count == 0, "legacy options normalize v3.1 fields");
+var mergedLoc = legacyOpts.Merge(System.Text.Json.JsonDocument.Parse("""{"LocationMode":"away"}""").RootElement);
+Assert(mergedLoc.LocationMode == "away", "merge LocationMode");
+mergedLoc = mergedLoc.Merge(System.Text.Json.JsonDocument.Parse("""{"HomeWifiSsid":"Cafe-5G","TrustWifi":true}""").RootElement);
+Assert(mergedLoc.ExtraHomeSsids.Contains("Cafe-5G"), "merge TrustWifi add");
+mergedLoc = mergedLoc.Merge(System.Text.Json.JsonDocument.Parse("""{"HomeWifiSsid":"Cafe-5G","TrustWifi":false}""").RootElement);
+Assert(!mergedLoc.ExtraHomeSsids.Contains("Cafe-5G"), "merge TrustWifi remove");
+foreach (string badJson in new[]
+{
+    """{"LocationMode":"invalid"}""",
+    """{"HomeWifiSsid":"Cafe-5G"}""",
+    """{"TrustWifi":true}""",
+    """{"HomeWifiSsid":"YOUR_HOME_SSID","TrustWifi":true}"""
+})
+{
+    bool rejected = false;
+    try { legacyOpts.Merge(System.Text.Json.JsonDocument.Parse(badJson).RootElement); }
+    catch (InvalidDataException) { rejected = true; }
+    Assert(rejected, "reject bad options patch: " + badJson);
+}
+{
+    var full = new PilotOptions();
+    for (int i = 0; i < 16; i++)
+        full = full.Merge(System.Text.Json.JsonDocument.Parse($$"""{"HomeWifiSsid":"Net-{{i}}","TrustWifi":true}""").RootElement);
+    bool capped = false;
+    try { full.Merge(System.Text.Json.JsonDocument.Parse("""{"HomeWifiSsid":"Net-16","TrustWifi":true}""").RootElement); }
+    catch (InvalidDataException) { capped = true; }
+    Assert(capped, "reject >16 ExtraHomeSsids");
+}
+
 Console.WriteLine($"integrated checks={checks}");
 if(args.Length>2 && args[1]=="frames")
 {

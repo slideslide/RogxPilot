@@ -2,6 +2,7 @@
 **/obj/
 **/logs/
 **/PilotData/
+artifacts/
 .vs/
 *.user
 *.suo
@@ -16,6 +17,7 @@
 *.bak
 *.tmp
 *.json
+!config.example.json
 *.jsonl
 *.pfx
 *.pem

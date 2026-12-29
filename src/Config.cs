@@ -4,7 +4,15 @@ namespace RogxPowerDaemon;
 
 public sealed class DaemonConfig
 {
-    public string HomeWifiSsid { get; set; } = "YOUR_HOME_SSID";
+    public const string PlaceholderSsid = "YOUR_HOME_SSID";
+    public const int MaxHomeSsids = 32;
+    public const string DefaultBalancedSchemeGuid = "381b4222-f694-41f0-9685-ff5bb260df2e";
+
+    public string HomeWifiSsid { get; set; } = "";
+    public string[] HomeWifiSsids { get; set; } = Array.Empty<string>();
+    public string HomeLocationMode { get; set; } = "wifi";
+    public bool HomeOnEthernet { get; set; } = false;
+    public int HomeBatteryLimit { get; set; } = 80;
     public int PollIntervalSeconds { get; set; } = 2;
     public int AwayLidClosedSleepSeconds { get; set; } = 30;
     public int WakeGraceSeconds { get; set; } = 30;
@@ -77,7 +85,7 @@ public sealed class DaemonConfig
         {
             Label = "在家/离电/合盖待机(极致省电/不休眠)",
             PerfMode = 2, SplW = 12, SpptW = 15, FpptW = 18, CoAll = -25,
-            PowerSchemeGuid = "47b0cf35-657d-4da7-853b-5e02f467ba42", // 后台静默模式
+            PowerSchemeGuid = DefaultBalancedSchemeGuid, // Windows Balanced (portable default)
             OverlayGuid = "961cc777-2547-4f9d-8174-7d86181b8a7a",     // Best Power Efficiency
             BoostMode = 0, Epp = 100, LidAction = 0, StandbyIdleSec = 0
         },
@@ -95,7 +103,7 @@ public sealed class DaemonConfig
         {
             Label = "在外/原装供电/合盖(最高充电效率/S0睡眠)",
             PerfMode = 2, SplW = 15, SpptW = 18, FpptW = 22, CoAll = -25,
-            PowerSchemeGuid = "47b0cf35-657d-4da7-853b-5e02f467ba42",
+            PowerSchemeGuid = DefaultBalancedSchemeGuid,
             OverlayGuid = "961cc777-2547-4f9d-8174-7d86181b8a7a",
             BoostMode = 0, Epp = 100, LidAction = 1, StandbyIdleSec = 0
         },
@@ -103,7 +111,7 @@ public sealed class DaemonConfig
         {
             Label = "在外/PD供电/合盖(最高充电效率/S0睡眠)",
             PerfMode = 2, SplW = 15, SpptW = 18, FpptW = 22, CoAll = -25,
-            PowerSchemeGuid = "47b0cf35-657d-4da7-853b-5e02f467ba42",
+            PowerSchemeGuid = DefaultBalancedSchemeGuid,
             OverlayGuid = "961cc777-2547-4f9d-8174-7d86181b8a7a",
             BoostMode = 0, Epp = 100, LidAction = 1, StandbyIdleSec = 0
         },
@@ -129,7 +137,7 @@ public sealed class DaemonConfig
         {
             Label = "在外/离电/合盖(防焖包30s后S0睡眠)",
             PerfMode = 2, SplW = 12, SpptW = 15, FpptW = 18, CoAll = -25,
-            PowerSchemeGuid = "47b0cf35-657d-4da7-853b-5e02f467ba42",
+            PowerSchemeGuid = DefaultBalancedSchemeGuid,
             OverlayGuid = "961cc777-2547-4f9d-8174-7d86181b8a7a",
             BoostMode = 0, Epp = 100, LidAction = 1, StandbyIdleSec = 120
         },
@@ -151,10 +159,83 @@ public sealed class DaemonConfig
         Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
     };
 
+    public static bool IsValidSsid(string? ssid)
+    {
+        if (string.IsNullOrWhiteSpace(ssid) || string.Equals(ssid, PlaceholderSsid, StringComparison.Ordinal))
+            return false;
+        if (ssid.Any(char.IsControl))
+            return false;
+        int bytes = System.Text.Encoding.UTF8.GetByteCount(ssid);
+        return bytes is >= 1 and <= 32;
+    }
+
+    public string[] GetConfiguredHomeSsids() => MergeSsids(HomeWifiSsid, HomeWifiSsids, null);
+
+    public string[] GetEffectiveHomeSsids(IEnumerable<string>? extra = null) =>
+        MergeSsids(HomeWifiSsid, HomeWifiSsids, extra);
+
+    private static string[] MergeSsids(string? primary, IEnumerable<string>? configured, IEnumerable<string>? extra)
+    {
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var list = new List<string>();
+        void Add(string? value)
+        {
+            if (IsValidSsid(value) && seen.Add(value!))
+                list.Add(value!);
+        }
+        Add(primary);
+        if (configured != null)
+            foreach (string item in configured) Add(item);
+        if (extra != null)
+            foreach (string item in extra) Add(item);
+        return list.ToArray();
+    }
+
+    public bool HasLocationConfig =>
+        HomeLocationMode is "always_home" or "always_away" ||
+        HomeOnEthernet ||
+        GetConfiguredHomeSsids().Length > 0;
+
+    public (bool IsHome, string Source) ResolveLocation(
+        IEnumerable<string>? connectedSsids,
+        bool hasEthernet,
+        string? overrideMode = null,
+        IEnumerable<string>? extraSsids = null)
+    {
+        if (overrideMode == "home") return (true, "manual_home");
+        if (overrideMode == "away") return (false, "manual_away");
+        if (HomeLocationMode == "always_home") return (true, "config_home");
+        if (HomeLocationMode == "always_away") return (false, "config_away");
+        if (HomeOnEthernet && hasEthernet) return (true, "ethernet");
+        var trusted = new HashSet<string>(GetEffectiveHomeSsids(extraSsids), StringComparer.Ordinal);
+        if (trusted.Count > 0 && connectedSsids != null)
+        {
+            foreach (string ssid in connectedSsids)
+                if (!string.IsNullOrEmpty(ssid) && trusted.Contains(ssid))
+                    return (true, "wifi");
+        }
+        return (false, "away");
+    }
+
     public static DaemonConfig Load(string path)
     {
         var cfg = JsonSerializer.Deserialize<DaemonConfig>(File.ReadAllText(path), JsonOpts)
             ?? throw new InvalidDataException("配置为空");
+        cfg.HomeWifiSsid ??= "";
+        cfg.HomeWifiSsids ??= Array.Empty<string>();
+        cfg.HomeLocationMode = string.IsNullOrEmpty(cfg.HomeLocationMode) ? "wifi" : cfg.HomeLocationMode;
+        if (cfg.HomeLocationMode is not ("wifi" or "always_home" or "always_away"))
+            throw new InvalidDataException("位置判定模式有误");
+        if (cfg.HomeWifiSsids.Length > MaxHomeSsids || cfg.HomeWifiSsids.Any(s => !IsValidSsid(s)))
+            throw new InvalidDataException("家庭 Wi-Fi 列表有误");
+        if (!string.IsNullOrEmpty(cfg.HomeWifiSsid) && cfg.HomeWifiSsid != PlaceholderSsid && !IsValidSsid(cfg.HomeWifiSsid))
+            throw new InvalidDataException("家庭 Wi-Fi 名称有误");
+        if (cfg.HomeBatteryLimit is < 60 or > 100)
+            throw new InvalidDataException("在家充电上限有误");
+        if (cfg.AwayAcBatteryLimit is int awayLimit && awayLimit is < 60 or > 100)
+            throw new InvalidDataException("外出充电上限有误");
+        if (cfg.BatteryBrightnessCap is < 0 or > 100)
+            throw new InvalidDataException("离电亮度上限有误");
         if (cfg.Scenarios == null || cfg.Scenarios.Count == 0) throw new InvalidDataException("缺少场景");
         // Older configurations use the AC profile when the corresponding PD entry is absent.
         foreach (string key in BuildDefaultScenarios().Keys)
@@ -164,7 +245,8 @@ public sealed class DaemonConfig
             if (profile.PerfMode is < 0 or > 2 || profile.Epp is < 0 or > 100 ||
                 profile.LidAction is < 0 or > 1 || profile.StandbyIdleSec < 0 || profile.BoostMode is < 0 or > 6 ||
                 profile.SplW is < 10 or > 93 || profile.SpptW is < 10 or > 93 || profile.FpptW is < 10 or > 93 ||
-                profile.CoAll is < -40 or > 0 || !Guid.TryParse(profile.PowerSchemeGuid, out _) ||
+                profile.CoAll is < -40 or > 0 ||
+                (!string.IsNullOrWhiteSpace(profile.PowerSchemeGuid) && !Guid.TryParse(profile.PowerSchemeGuid, out _)) ||
                 !Guid.TryParse(profile.OverlayGuid, out _)) throw new InvalidDataException($"场景配置有误 · {key}");
         }
         if (cfg.OpenCoreOffsets is { Length: > 0 } offsets && (offsets.Length != 16 || offsets.Any(n => n is < -35 or > 0)))
@@ -173,6 +255,9 @@ public sealed class DaemonConfig
             || cfg.ManagedAcProcesses.Any(string.IsNullOrWhiteSpace)) throw new InvalidDataException("接管配置有误");
         if (cfg.AwayLidClosedSleepSeconds < 0 || cfg.AcIdleCloseSeconds < 0 || cfg.WakeGraceSeconds < 0)
             throw new InvalidDataException("等待时间有误");
+        cfg.HomeWifiSsids = cfg.HomeWifiSsids.Distinct(StringComparer.Ordinal).ToArray();
+        if (cfg.GetConfiguredHomeSsids().Length > MaxHomeSsids)
+            throw new InvalidDataException("家庭 Wi-Fi 数量超出上限");
         return cfg;
     }
 

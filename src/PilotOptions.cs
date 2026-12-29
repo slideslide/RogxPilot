@@ -24,26 +24,37 @@ internal sealed record PilotOptions
     public HashSet<string> PlacementApps { get; init; } = new();
     public bool AdaptiveFrames { get; init; }
     public bool EcoBackground { get; init; }
+    public string LocationMode { get; init; } = "auto";
+    public HashSet<string> ExtraHomeSsids { get; init; } = new(StringComparer.Ordinal);
     public Dictionary<string, int> SceneBiases { get; init; } = new();
     public Dictionary<string, string> Corrections { get; init; } = new();
 
     internal static bool ValidApp(string id) => id != null && Regex.IsMatch(id, @"\A[0-9a-f]{32}\z");
     private static bool ValidScene(string scene) => Regex.IsMatch(scene, @"\A(Home|Away)_(AC|PD|BAT)_(Open|Closed)\z");
     private static bool ValidCategory(string category) => category is "auto" or "game" or "video" or "browser" or "development" or "remote" or "office" or "other";
+    internal static bool ValidSsid(string ssid) =>
+        !string.IsNullOrWhiteSpace(ssid) && !string.Equals(ssid, "YOUR_HOME_SSID", StringComparison.Ordinal) &&
+        !ssid.Any(char.IsControl) && System.Text.Encoding.UTF8.GetByteCount(ssid) is >= 1 and <= 32;
 
     public PilotOptions Validate()
     {
+        var mode = string.IsNullOrEmpty(LocationMode) ? "auto" : LocationMode;
+        var extra = ExtraHomeSsids ?? new HashSet<string>(StringComparer.Ordinal);
         if (Mode is not ("manual" or "auto") || ManualTier is not ("Idle" or "Light" or "Work" or "Compute" or "Graphics") ||
             Bias is < -2 or > 2 || TargetMinutes is < 0 or > 720 || ChargeLimit is not (0 or >= 60 and <= 100) ||
             RefreshHz is not (0 or 60 or 180) || TargetFps is < 30 or > 180 || PlacementApps == null ||
             LearnMode is not ("adaptive" or "observe" or "frozen") || TaskSeries is < 1 or > 3 ||
             PausedApps == null || PausedApps.Count > 256 || PausedApps.Any(id => !ValidApp(id)) || ObserveFrames && AdaptiveFrames ||
+            mode is not ("auto" or "home" or "away") || extra.Count > 16 || extra.Any(s => !ValidSsid(s)) ||
             SceneBiases == null || Corrections == null || PlacementApps.Count > 64 || Corrections.Count > 256 ||
             SceneBiases.Count > 12) throw new InvalidDataException();
         if (PlacementApps.Any(id => !ValidApp(id)) || Corrections.Any(kv => !ValidApp(kv.Key) || !ValidCategory(kv.Value)) ||
             SceneBiases.Any(kv => !ValidScene(kv.Key) || kv.Value is < -2 or > 2)) throw new InvalidDataException();
         // A clock change can invalidate a temporary release without invalidating the user’s saved settings.
-        return BoostUntilUtc > DateTime.UtcNow.AddMinutes(60) ? this with { BoostUntilUtc = null } : this;
+        var normalized = LocationMode == mode && ExtraHomeSsids != null
+            ? this
+            : this with { LocationMode = mode, ExtraHomeSsids = new HashSet<string>(extra, StringComparer.Ordinal) };
+        return normalized.BoostUntilUtc > DateTime.UtcNow.AddMinutes(60) ? normalized with { BoostUntilUtc = null } : normalized;
     }
 
     public PilotOptions Merge(JsonElement update)
@@ -55,6 +66,8 @@ internal sealed record PilotOptions
         bool? pause = null;
         string placement = null;
         bool? allow = null;
+        string wifiSsid = null;
+        bool? trustWifi = null;
         var keys = new HashSet<string>();
         foreach (var field in update.EnumerateObject())
         {
@@ -67,6 +80,10 @@ internal sealed record PilotOptions
                     next = next with { ManualTier = value.GetString() };
                     break;
                 case "Enabled": next = next with { Enabled = value.GetBoolean() }; break;
+                case "LocationMode" when value.GetString() is "auto" or "home" or "away":
+                    next = next with { LocationMode = value.GetString() }; break;
+                case "HomeWifiSsid": wifiSsid = value.GetString() ?? throw new InvalidDataException(); break;
+                case "TrustWifi": trustWifi = value.GetBoolean(); break;
                 case "Learn": next = next with { Learn = value.GetBoolean() }; break;
                 case "LearnMode" when value.GetString() is "adaptive" or "observe" or "frozen":
                     next = next with { LearnMode = value.GetString() }; break;
@@ -115,6 +132,15 @@ internal sealed record PilotOptions
             if (allow.Value) next.PlacementApps.Add(placement);
             else next.PlacementApps.Remove(placement);
             if (next.PlacementApps.Count > 64) throw new InvalidDataException();
+        }
+        if ((wifiSsid == null) != (trustWifi == null)) throw new InvalidDataException();
+        if (wifiSsid != null)
+        {
+            if (!ValidSsid(wifiSsid)) throw new InvalidDataException();
+            next = next with { ExtraHomeSsids = new HashSet<string>(ExtraHomeSsids ?? new(), StringComparer.Ordinal) };
+            if (trustWifi.Value) next.ExtraHomeSsids.Add(wifiSsid);
+            else next.ExtraHomeSsids.Remove(wifiSsid);
+            if (next.ExtraHomeSsids.Count > 16) throw new InvalidDataException();
         }
         if (scene != null)
         {

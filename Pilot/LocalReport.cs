@@ -40,6 +40,8 @@ internal static class LocalReport
             ComputePercent = Readings.Value("ComputeBusyPercent"), VideoPercent = Readings.Value("VideoBusyPercent"),
             ThermalHold = PilotState.GetBool("Diagnostics.ThermalHold"), Tier = Readings.Tier(PilotState.Get("LoadTier")),
             Co = Readings.CoStatus, Ppt = Readings.PptStatus,
+            LocationSource = PilotState.Get("LocationSource", ""),
+            HomeSsidCount = Readings.Value("HomeSsidCount"),
             Trend = Readings.History(Readings.Node("History")).TakeLast(60).ToArray()
         };
         return JsonSerializer.SerializeToUtf8Bytes(report, new JsonSerializerOptions { WriteIndented = true });

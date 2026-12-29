@@ -32,6 +32,7 @@ internal sealed record SettingUndo(string Scene, JsonElement Before, JsonElement
             "TaskSeries" => "任务第 " + First("TaskSeries") + " 组",
             "SoftPlacement" => OnOff("SoftPlacement") + "软调度",
             "EcoBackground" => OnOff("EcoBackground") + "后台节能",
+            "LocationMode" => First("LocationMode") switch { "home" => "手动在家", "away" => "手动外出", _ => "自动位置判定" },
             _ => "上次设置"
         };
     }
@@ -53,7 +54,7 @@ internal sealed record SettingUndo(string Scene, JsonElement Before, JsonElement
         {
             if (field.Name is not ("Enabled" or "Mode" or "ManualTier" or "Bias" or "TargetMinutes" or
                 "ChargeLimit" or "RefreshHz" or "TargetFps" or "Learn" or "LearnMode" or "TaskSeries" or
-                "ObserveFrames" or "AdaptiveFrames" or "EcoBackground" or "SoftPlacement")) return null;
+                "ObserveFrames" or "AdaptiveFrames" or "EcoBackground" or "SoftPlacement" or "LocationMode")) return null;
             if (options[field.Name] is not JsonValue original) return null;
             old[field.Name] = JsonNode.Parse(original.ToJsonString());
         }
