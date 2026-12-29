@@ -305,6 +305,45 @@ finally
     File.Delete(cmdPath);
     File.Delete(cmdPath + ".tmp");
 }
+var stateDirectory = Directory.CreateTempSubdirectory("pilot-state-");
+var statePath = Path.Combine(stateDirectory.FullName, "中文 快照.json");
+try
+{
+    byte[] first = "{\"Revision\":1}"u8.ToArray();
+    byte[] next = "{\"Revision\":2}"u8.ToArray();
+    SnapshotFile.Publish(statePath, first);
+    Assert(File.ReadAllBytes(statePath).SequenceEqual(first), "initial snapshot");
+    using (var old = SnapshotFile.OpenRead(statePath))
+    {
+        SnapshotFile.Publish(statePath, next);
+        Assert(File.ReadAllBytes(statePath).SequenceEqual(next), "new reader sees committed revision");
+        var previous = new byte[first.Length];
+        old.ReadExactly(previous);
+        Assert(previous.SequenceEqual(first), "existing reader keeps complete old revision");
+    }
+    bool refused = false;
+    using (File.Open(statePath, FileMode.Open, FileAccess.Read, FileShare.None))
+    {
+        try { SnapshotFile.Publish(statePath, first); }
+        catch (IOException error) when ((error.HResult & 0xffff) is 32 or 33 or 1175) { refused = true; }
+    }
+    Assert(refused && File.ReadAllBytes(statePath).SequenceEqual(next), "exclusive reader keeps previous publication");
+    var info = new FileInfo(statePath);
+    var rules = info.GetAccessControl();
+    rules.SetAccessRuleProtection(true, true);
+    info.SetAccessControl(rules);
+    var access = System.Security.AccessControl.AccessControlSections.Access;
+    var savedAcl = info.GetAccessControl().GetSecurityDescriptorSddlForm(access);
+    SnapshotFile.Publish(statePath, first);
+    Assert(info.GetAccessControl().GetSecurityDescriptorSddlForm(access) == savedAcl, "custom snapshot DACL retained");
+    Assert(!File.Exists(statePath + ".tmp") && File.ReadAllBytes(statePath).SequenceEqual(first), "recovery after lock");
+}
+finally
+{
+    File.Delete(statePath + ".tmp");
+    File.Delete(statePath);
+    stateDirectory.Delete();
+}
 var a = new ActivitySignal(30000,"task",new string('a',32),"office",12,false,false,false);
 var ps = new PowerSample(1000,false,false,true,true,72,12,48,64,5,10,0,0,2,7,95,50,null,a);
 var coreScores = Enumerable.Range(0, 16).Select(i => new CoreScore(i, i / 8, 100, 1, 90, i < 8 ? 88 : 100, true)).ToArray();

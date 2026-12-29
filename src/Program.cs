@@ -25,7 +25,11 @@ internal static class Program
                     uint state = ScmNative.GetServiceState(Name);
                     Console.WriteLine($"Service '{Name}': {(state == 4 ? "Running" : state == 1 ? "Stopped" : $"State({state})")}");
                     string path = Path.Combine(Root, "state.json");
-                    if (File.Exists(path)) Console.WriteLine(File.ReadAllText(path));
+                    if (File.Exists(path))
+                    {
+                        using var reader = new StreamReader(SnapshotFile.OpenRead(path));
+                        Console.WriteLine(reader.ReadToEnd());
+                    }
                     else Console.WriteLine("No state.json yet.");
                     return state == 0 ? 1 : 0;
                 case "preflight":
@@ -95,7 +99,8 @@ internal static class Program
         foreach (var kv in ac.GetServiceStates(cfg)) Console.WriteLine($"  SVC {kv.Key}: {kv.Value}");
         if (ScmNative.GetServiceState(Name) == ScmNative.SERVICE_RUNNING)
         {
-            using var state = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(Root, "state.json")));
+            using var stream = SnapshotFile.OpenRead(Path.Combine(Root, "state.json"));
+            using var state = JsonDocument.Parse(stream);
             if (!state.RootElement.TryGetProperty("Telemetry", out var data)) return Fail("守护服务尚无 SMU 快照。");
             Console.WriteLine($"SMU snapshot: {data}");
         }

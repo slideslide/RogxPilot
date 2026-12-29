@@ -912,15 +912,13 @@ public sealed class DaemonEngine : IDisposable
         try
         {
             snap.Changed = ChangedGroups(_previousSnapshot, snap);
-            string tmp = _statePath + ".tmp";
-            File.WriteAllBytes(tmp, JsonSerializer.SerializeToUtf8Bytes(snap, SnapshotFormat));
-            if (File.Exists(_statePath))
-                File.Replace(tmp, _statePath, null);
-            else
-                File.Move(tmp, _statePath);
+            SnapshotFile.Publish(_statePath, JsonSerializer.SerializeToUtf8Bytes(snap, SnapshotFormat));
             _previousSnapshot = snap;
         }
-        catch (Exception ex) { Logger.Warn($"Snapshot unavailable: {ex.GetType().Name}"); }
+        catch (Exception ex)
+        {
+            Logger.Warn($"Snapshot unavailable: {ex.GetType().Name} (0x{ex.HResult:X8}, revision {snap.Revision})");
+        }
     }
 
     private static readonly JsonSerializerOptions SnapshotFormat = new()
