@@ -104,6 +104,7 @@ internal sealed class CenterForm : Form
     private int _selectedPage;
     private OrbitPanel? _quickOrbit, _overviewOrbit;
     private HistoryGraph? _overviewGraph;
+    private Action? _arrangeOverview;
     private Control? _sourceDetails;
     private FlowLayoutPanel? _overviewPage, _sourcesPage;
     private OrbitButton? _sourcesBack;
@@ -126,7 +127,8 @@ internal sealed class CenterForm : Form
     private static readonly string[] Categories = { "auto", "game", "video", "browser", "development", "remote", "office", "other" };
     private readonly Label _sceneCaption = Style.Label("", 9, false, Style.Dim);
     private readonly HistoryGraph _historyGraph = new() { Height = 176, Dock = DockStyle.Top, Margin = new Padding(4, 8, 4, 12) };
-    private bool _compactGrid;
+    private enum CoreLayout { Wide, Compact, Paired }
+    private CoreLayout _coreLayout;
     private readonly DataGridView _coreGrid = new()
     {
         Dock = DockStyle.Top, Height = 330, ReadOnly = true, AllowUserToAddRows = false,
@@ -191,7 +193,13 @@ internal sealed class CenterForm : Form
         _coreGrid.AllowUserToResizeColumns = false;
         _coreGrid.ClientSizeChanged += (_, _) =>
         {
-            if (_coreGrid.Columns.Count == 5 && _compactGrid != UseCompactGrid) RefreshCoreGrid();
+            if (_coreGrid.Columns.Count == 5 && _coreLayout != CoreTableLayout()) RefreshCoreGrid();
+        };
+        _coreGrid.FontChanged += (_, _) =>
+        {
+            // DataGridView finishes recomputing row heights after its FontChanged event.
+            if (_coreGrid.IsHandleCreated && _coreGrid.Columns.Count == 5)
+                _coreGrid.BeginInvoke((Action)(() => { if (!_coreGrid.IsDisposed) RefreshCoreGrid(); }));
         };
         Eclipse.DarkScroll(_coreGrid);
         Disposed += (_, _) => _scene.Dispose();
@@ -490,7 +498,7 @@ internal sealed class CenterForm : Form
         {
             var label = Style.Label("", size, false, color);
             label.AutoSize = false;
-            label.AutoEllipsis = true;
+            label.UseMnemonic = false;
             label.TextAlign = ContentAlignment.MiddleLeft;
             _live[key] = label;
             summary.Controls.Add(label);
@@ -522,25 +530,49 @@ internal sealed class CenterForm : Form
             int gutter = narrow ? U(12) : U(26);
             int left = narrow ? width : (int)(width * .38);
             int stackedOrbit = narrow && !_quick ? U(294) : 0;
-            int h = narrow ? stackedOrbit + U(_quick ? 340 : 370) : Math.Clamp(page.ClientSize.Height - page.Padding.Vertical, U(418), U(704));
+            int x = narrow ? gutter : left + gutter;
+            int w = Math.Max(1, width - x - gutter);
+            int HeightFor(Label label, int minDip)
+            {
+                const string separator = "    ·    ";
+                string value = label.AccessibleDescription ?? "";
+                bool Fits(string s) => TextRenderer.MeasureText(s, label.Font, Size.Empty,
+                    TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width <= w;
+                if (value.Contains(separator) && !Fits(value))
+                {
+                    var compact = value.Replace(separator, " · ");
+                    value = Fits(compact) ? compact : value.Replace(separator, Environment.NewLine);
+                }
+                label.Text = value;
+                return Math.Max(U(minDip), label.GetPreferredSize(new Size(w, 0)).Height + 4);
+            }
+            int sceneHeight = HeightFor(scenario, 27);
+            int estimateHeight = HeightFor(remaining, 34);
+            int powerHeight = HeightFor(power, 28);
+            int impactHeight = HeightFor(impact, 28);
+            int actionHeight = HeightFor(action, 26);
+            int graphHeight = Math.Max(U(86), _overviewGraph.Font.Height * 3 + U(22));
+            int minimum = sceneHeight + estimateHeight + powerHeight + graphHeight + impactHeight + actionHeight + U(92);
+            int target = narrow ? U(_quick ? 340 : 370) : Math.Clamp(page.ClientSize.Height - page.Padding.Vertical, U(418), U(704));
+            int h = stackedOrbit + Math.Max(minimum, target);
             dashboard.Margin = new Padding(inset, 0, 0, U(6));
             dashboard.Size = new Size(width, h);
             _overviewOrbit.Visible = stackedOrbit > 0 || !narrow;
             _overviewOrbit.SetBounds(0, narrow ? h - stackedOrbit : 0, left, narrow ? stackedOrbit : h);
-            int x = narrow ? gutter : left + gutter;
-            int innerHeight = Math.Min(h - stackedOrbit, U(484));
+            int innerHeight = Math.Min(h - stackedOrbit, Math.Max(minimum, U(484)));
             int y = (h - stackedOrbit - innerHeight) / 2;
-            summary.SetBounds(x, y, Math.Max(1, width - x - gutter), innerHeight);
-            int w = summary.Width;
-            scenario.SetBounds(0, 0, w, U(27));
-            remaining.SetBounds(0, scenario.Bottom + U(4), w, Math.Max(U(34), remaining.Font.Height + 4));
-            power.SetBounds(0, remaining.Bottom, w, U(28));
-            int bottom = summary.Height - U(4);
-            _detailsButton.SetBounds(0, bottom - U(45), U(120), U(44));
-            action.SetBounds(0, _detailsButton.Top - U(38), w, U(26));
-            impact.SetBounds(0, action.Top - U(28), w, U(28));
-            _overviewGraph.SetBounds(0, power.Bottom + U(12), w, Math.Max(U(70), impact.Top - power.Bottom - U(27)));
+            summary.SetBounds(x, y, w, innerHeight);
+            scenario.SetBounds(0, 0, w, sceneHeight);
+            remaining.SetBounds(0, scenario.Bottom + U(4), w, estimateHeight);
+            power.SetBounds(0, remaining.Bottom, w, powerHeight);
+            _detailsButton.SetBounds(0, innerHeight - U(49), Math.Min(w, Math.Max(U(120), _detailsButton.PreferredSize.Width)), U(44));
+            action.SetBounds(0, _detailsButton.Top - U(12) - actionHeight, w, actionHeight);
+            impact.SetBounds(0, action.Top - impactHeight, w, impactHeight);
+            _overviewGraph.SetBounds(0, power.Bottom + U(12), w, impact.Top - power.Bottom - U(27));
         }
+        _arrangeOverview = Arrange;
+        foreach (var label in new[] { scenario, remaining, power, impact, action })
+            label.FontChanged += (_, _) => Arrange();
         page.ClientSizeChanged += (_, _) => Arrange();
         page.VisibleChanged += (_, _) => Arrange();
         var container = new Panel { Dock = DockStyle.Fill, BackColor = Style.Bg };
@@ -1385,18 +1417,27 @@ internal sealed class CenterForm : Form
             RefreshSources(stamp, decision, lid);
             return;
         }
+        bool changed = false;
+        void UpdateHeadline(string key, string value)
+        {
+            var label = _live[key];
+            if (label.AccessibleDescription == value) return;
+            label.AccessibleDescription = value;
+            changed = true;
+        }
         string location = scene.StartsWith("Home_") ? "在家" : scene.StartsWith("Away_") ? "外出" : "位置待确认";
-        Set("OverviewScene", Readings.Connected ? $"{location}    /    {lid}" : "设备状态");
-        Set("OverviewEstimate", !Readings.Connected ? PilotState.SnapshotStatus : Readings.BatteryMode ? Readings.Forecast + "    ·    " + Readings.Power : Readings.Percent + "    ·    " + Readings.Supply);
+        UpdateHeadline("OverviewScene", Readings.Connected ? $"{location}    /    {lid}" : "设备状态");
+        UpdateHeadline("OverviewEstimate", !Readings.Connected ? PilotState.SnapshotStatus : Readings.BatteryMode ? Readings.Forecast + "    ·    " + Readings.Power : Readings.Percent + "    ·    " + Readings.Supply);
         string energyAge = Node("Energy") == null ? Readings.Missing("Energy") : Readings.Age("Energy.SampledUtc");
-        Set("OverviewPower", !Readings.Connected ? LastSample() : Readings.External
+        UpdateHeadline("OverviewPower", !Readings.Connected ? LastSample() : Readings.External
             ? $"{ChargeLimit}    ·    {Readings.ExternalFlow}"
             : $"{Readings.Percent}    ·    {Readings.Supply}    ·    {energyAge}");
         var strongest = new[] { ("计算引擎", "ComputeBusyPercent"), ("视频引擎", "VideoBusyPercent"), ("3D 引擎", "GpuBusyPercent"), ("CPU", "CpuBusyPercent") }
             .Select(engine => (Name: engine.Item1, Value: Readings.Value(engine.Item2))).MaxBy(item => item.Value);
         string impact = strongest.Value is >= 10 ? $"{strongest.Name} {strongest.Value:0}%" : Readings.Tier(Get("LoadTier"));
-        Set("Impact", Readings.Connected ? impact + "    ·    " + decision : "等待新的采样");
-        Set("OverviewAction", Readings.Connected ? $"{Readings.Action}    ·    {OwnerName}" : "");
+        UpdateHeadline("Impact", Readings.Connected ? impact + "    ·    " + decision : "等待新的采样");
+        UpdateHeadline("OverviewAction", Readings.Connected ? $"{Readings.Action}    ·    {OwnerName}" : "");
+        if (changed) _arrangeOverview?.Invoke();
         _overviewOrbit?.RefreshReading();
         _overviewGraph?.SetHistory(Node("History"));
     }
@@ -1749,13 +1790,21 @@ internal sealed class CenterForm : Form
     private static string SceneTitle(string scene) =>
         $"{(scene.StartsWith("Home_", StringComparison.Ordinal) ? "在家" : "外出")} · {SourceLabel(scene.Split('_')[1])} · {LidLabel(scene.Split('_')[2])}";
 
-    private bool UseCompactGrid => _coreGrid.ClientSize.Width < UiScale.Units(this, 600);
+    private CoreLayout CoreTableLayout()
+    {
+        // The five compact columns need room for 100.0%, two-digit watts and CCD labels.
+        int width = _coreGrid.ClientSize.Width;
+        if (width < 16 * _coreGrid.Font.Height) return CoreLayout.Paired;
+        return width < UiScale.Units(this, 600) ? CoreLayout.Compact : CoreLayout.Wide;
+    }
 
     private void RefreshCoreGrid()
     {
         bool initializing = _coreGrid.Columns.Count == 0;
-        bool resize = initializing || _compactGrid != UseCompactGrid;
-        _compactGrid = UseCompactGrid;
+        var layout = CoreTableLayout();
+        bool resize = initializing || _coreLayout != layout;
+        _coreLayout = layout;
+        bool paired = layout == CoreLayout.Paired;
         if (initializing)
         {
             _coreGrid.AutoSizeRowsMode = DataGridViewAutoSizeRowsMode.None;
@@ -1768,9 +1817,21 @@ internal sealed class CenterForm : Form
         }
         if (resize)
         {
-            string[] headers = _compactGrid ? new[] { "核心", "CO", "CC6", "功率 W", "画像" }
-                                            : new[] { "核心", "CO 请求", "CC6 驻留", "核心功率", "画像状态" };
-            int[] weights = _compactGrid ? new[] { 18, 14, 23, 24, 21 } : new[] { 16, 18, 20, 21, 25 };
+            (string[] headers, int[] weights) = layout switch
+            {
+                CoreLayout.Paired => (new[] { "核心", "CO", "CC6 · 功率", "W", "画像" }, new[] { 32, 14, 41, 24, 27 }),
+                CoreLayout.Compact => (new[] { "核心", "CO", "CC6", "功率 W", "画像" }, new[] { 18, 14, 23, 24, 21 }),
+                _ => (new[] { "核心", "CO 请求", "CC6 驻留", "核心功率", "画像状态" }, new[] { 16, 18, 20, 21, 25 })
+            };
+            // Before folding a field, move the focus to its paired cell on the same core.
+            // Otherwise DataGridView can select the first row when hiding the current column.
+            if (paired && _coreGrid.CurrentCell is { ColumnIndex: 1 or 3 } cell)
+                _coreGrid.CurrentCell = _coreGrid[cell.ColumnIndex - 1, cell.RowIndex];
+            _coreGrid.Columns[1].Visible = !paired;
+            _coreGrid.Columns[3].Visible = !paired;
+            var wrap = paired ? DataGridViewTriState.True : DataGridViewTriState.False;
+            _coreGrid.Columns[0].DefaultCellStyle.WrapMode = wrap;
+            _coreGrid.Columns[2].DefaultCellStyle.WrapMode = wrap;
             for (int i = 0; i < headers.Length; i++)
             {
                 _coreGrid.Columns[i].HeaderText = headers[i];
@@ -1792,10 +1853,19 @@ internal sealed class CenterForm : Form
             string profile = "—";
             if (score?["Stable"] is JsonValue status && status.TryGetValue<bool>(out var stable) &&
                 Readings.Number(score["Ccd"]) is double ccd && ccd is 0 or 1)
-                profile = $"CCD{ccd}{(_compactGrid ? Environment.NewLine : " · ")}{(stable ? "候选" : "排除")}";
+                profile = $"CCD{ccd}{(layout == CoreLayout.Wide ? " · " : Environment.NewLine)}{(stable ? "候选" : "排除")}";
             string Format(JsonArray? data, string format, string suffix = "") => data != null && i < data.Count && Readings.Number(data[i]) is double n
                 ? n.ToString(format) + suffix : "—";
-            var row = new[] { count == 0 ? "—" : $"C{i:00}", Format(offsets, "0"), Format(cc6, "0.0", "%"), Format(power, "0.000", _compactGrid ? "" : " W"), profile };
+            string core = count == 0 ? "—" : $"C{i:00}";
+            string co = Format(offsets, "0");
+            string residency = Format(cc6, "0.0", "%");
+            string watts = Format(power, "0.000", layout == CoreLayout.Compact ? "" : " W");
+            if (paired && count > 0)
+            {
+                core += Environment.NewLine + "CO " + co;
+                residency += Environment.NewLine + watts;
+            }
+            var row = new[] { core, co, residency, watts, profile };
             for (int col = 0; col < row.Length; col++)
                 if (!Equals(_coreGrid[col, i].Value, row[col])) _coreGrid[col, i].Value = row[col];
         }

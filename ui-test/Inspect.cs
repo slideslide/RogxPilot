@@ -213,6 +213,24 @@ internal static class Inspect
                 }
                 if (kind == "narrow" && i == (quick ? 1 : 0))
                 {
+                    var overview = Field<Dictionary<string, Label>>(form, "_live");
+                    var estimate = overview["OverviewEstimate"];
+                    var graph = Field<HistoryGraph>(form, "_overviewGraph");
+                    var savedFont = estimate.Font;
+                    using (var large = new Font(savedFont.FontFamily, savedFont.Size * 1.5f, savedFont.Style, savedFont.Unit))
+                    {
+                        estimate.Font = large;
+                        Pump(form);
+                        Check(estimate.Text.Contains(Readings.Forecast) && estimate.Text.Contains(Readings.Power), "complete narrow estimate");
+                        foreach (var line in estimate.Text.Split(Environment.NewLine))
+                            Check(TextRenderer.MeasureText(line, estimate.Font, Size.Empty, TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine).Width <= estimate.Width, "fit estimate " + line);
+                        Check(estimate.Height >= estimate.Font.Height * estimate.Text.Split(Environment.NewLine).Length &&
+                              estimate.Bottom <= overview["OverviewPower"].Top && overview["OverviewPower"].Bottom < graph.Top && graph.Bottom < overview["Impact"].Top,
+                              "estimate, plot, and impact separate");
+                        Snap(form, quick ? "quick-estimate-enlarged" : "estimate-enlarged");
+                        estimate.Font = savedFont;
+                        Pump(form);
+                    }
                     Field<Button>(form, "_detailsButton").PerformClick();
                     string slug = quick ? "quick-details-narrow" : "details-narrow";
                     InspectLayout(form, slug);
@@ -675,7 +693,7 @@ internal static class Inspect
             page.AutoScrollPosition = new Point(0, coreCard.Top);
             Pump(form);
             Snap(form, "cores-" + size);
-            var lastCore = coreGrid.GetCellDisplayRectangle(3, 15, true);
+            var lastCore = coreGrid.GetCellDisplayRectangle(coreGrid.Columns[3].Visible ? 3 : 2, 15, true);
             var location = page.PointToClient(coreGrid.PointToScreen(lastCore.Location));
             int below = location.Y + lastCore.Height - page.ClientSize.Height;
             if (below > 0) page.AutoScrollPosition = new Point(0, below - page.AutoScrollPosition.Y + 4);
@@ -690,7 +708,45 @@ internal static class Inspect
             InspectLayout(form, "trail-" + size);
             Snap(form, "trail-" + size);
         }
-        form.ClientSize = original;
+        var table = Visible(form).OfType<DataGridView>().Single();
+        var regular = table.Font;
+        using (var enlarged = new Font(regular.FontFamily, regular.Size * 1.5f, regular.Style, regular.Unit))
+        {
+            var narrow = form.ClientSize;
+            foreach (int column in new[] { 1, 3 })
+            {
+                form.ClientSize = original;
+                table.Font = regular;
+                Pump(form);
+                table.CurrentCell = table[column, 15];
+                form.ClientSize = narrow;
+                table.Font = enlarged;
+                Pump(form);
+                Check(!table.Columns[1].Visible && !table.Columns[3].Visible && table.CurrentRow?.Index == 15 &&
+                    table.CurrentCell?.ColumnIndex == column - 1, "retain selection when folding column " + column);
+            }
+            Check(table[0, 15].Value?.ToString() == "C15" + Environment.NewLine + "CO -33" &&
+                table[2, 15].Value?.ToString() == "100.0%" + Environment.NewLine + "12.589 W" &&
+                table[4, 15].Value?.ToString() == "CCD1" + Environment.NewLine + "排除", "paired table retains values");
+            InspectLayout(form, "enlarged");
+            page.AutoScrollPosition = Point.Empty;
+            Pump(form);
+            page.AutoScrollPosition = new Point(0, table.Parent!.Parent!.Top);
+            Pump(form);
+            Snap(form, "cores-enlarged");
+            var end = table.GetCellDisplayRectangle(2, 15, true);
+            int edge = page.PointToClient(table.PointToScreen(end.Location)).Y + end.Height;
+            page.AutoScrollPosition = new Point(0, edge - page.ClientSize.Height - page.AutoScrollPosition.Y + 4);
+            Pump(form);
+            int top = page.PointToClient(table.PointToScreen(end.Location)).Y;
+            Check(end.Width > 0 && end.Height > 0 && top >= 0 && top + end.Height <= page.ClientSize.Height, "paired final row in viewport");
+            Snap(form, "cores-enlarged-end");
+            form.ClientSize = original;
+            table.Font = regular;
+            Pump(form);
+            Check(table.Columns.Cast<DataGridViewColumn>().All(c => c.Visible) && table.CurrentRow?.Index == 15 &&
+                table[0, 15].Value?.ToString() == "C15" && table[1, 15].Value?.ToString() == "-33", "rotate back restores columns and selection");
+        }
         PilotState.Notify("");
         int observed = trail.Entries.Count;
         Click("清除调度记录");
