@@ -2,7 +2,6 @@ using System.Drawing.Drawing2D;
 using System.Drawing.Imaging;
 using System.Drawing.Text;
 using System.Runtime.InteropServices;
-using System.Text.Json;
 
 namespace RogxPowerDaemon;
 
@@ -14,12 +13,12 @@ internal sealed class WidgetForm : Form
     private static readonly int[] Zooms = { 65, 80, 100, 115, 125, 150 };
     private static readonly string[] Preferences = { "续航", "均衡", "性能" };
     private readonly Action? _openCenter;
-    private readonly string? _positionFile;
+    private readonly bool _remember;
     private bool _moved, _pinned, _panelOpen, _keyboard;
     private int _zoom = 100, _focus = Disc, _hot = -1;
     private Point? _drag;
-    private readonly record struct PaintState(string Layout, bool Silk, bool Through, Size Size, int Highlight,
-        bool Keyboard, bool Expanded, float? Battery, int Halo, int Preference, DateTimeOffset? Boost,
+    private readonly record struct PaintState(string Layout, BatteryFace Face, bool Through, Size Size, int Highlight,
+        bool Keyboard, bool Expanded, int Preference, DateTimeOffset? Boost,
         bool Writable, bool Error, string Hint, string Readout, string Details);
     private PaintState? _last;
     private RectangleF[] _targets = Array.Empty<RectangleF>();
@@ -30,7 +29,6 @@ internal sealed class WidgetForm : Form
     private bool ShowReadout => !Through && (Highlight == Disc || _pinned || _panelOpen);
     private int Count => _panelOpen ? Cancel + 1 : FirstDuration;
     internal string LayoutName { get; private set; } = "标准";
-    internal bool Silk { get; private set; }
     internal bool Through { get; private set; }
     [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
     internal Func<bool>? CanRefresh { get; init; }
@@ -48,8 +46,6 @@ internal sealed class WidgetForm : Form
         }
     }
 
-    private sealed record Placement(string Layout, bool Silk, int Zoom, int X, int Y);
-
     public WidgetForm(Action? openCenter = null, bool remember = false)
     {
         _openCenter = openCenter;
@@ -61,30 +57,21 @@ internal sealed class WidgetForm : Form
         AutoScaleMode = AutoScaleMode.None;
         StartPosition = FormStartPosition.Manual;
         var area = Screen.FromPoint(Cursor.Position).WorkingArea;
-        if (remember && !PilotState.PreviewMode && Environment.UserInteractive)
+        _remember = remember;
+        var saved = DesktopStyle.Current;
+        if (remember && saved.X is int x && saved.Y is int y)
         {
-            _positionFile = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RogxPowerDaemon", "widget.json");
-            try
-            {
-                if (File.Exists(_positionFile) && JsonSerializer.Deserialize<Placement>(File.ReadAllText(_positionFile)) is { } saved)
-                {
-                    if (Layouts.Contains(saved.Layout)) LayoutName = saved.Layout;
-                    if (Zooms.Contains(saved.Zoom)) _zoom = saved.Zoom;
-                    Silk = saved.Silk;
-                    area = Screen.FromPoint(new Point(saved.X, saved.Y)).WorkingArea;
-                    SetLayout(LayoutName);
-                    Location = Within(area, new Point(saved.X, saved.Y));
-                }
-                else PlaceDefault(area);
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { PlaceDefault(area); }
+            if (Layouts.Contains(saved.Layout)) LayoutName = saved.Layout;
+            if (Zooms.Contains(saved.Zoom)) _zoom = saved.Zoom;
+            area = Screen.FromPoint(new Point(x, y)).WorkingArea;
+            SetLayout(LayoutName);
+            Location = Within(area, new Point(x, y));
         }
         else PlaceDefault(area);
         var menu = Eclipse.Menu();
         foreach (var name in Layouts) menu.Items.Add(name, null, (_, _) => SetLayout(name));
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add("月蚀 · 35%", null, (_, _) => SetTheme(false));
-        menu.Items.Add("光弦 · 38%", null, (_, _) => SetTheme(true));
+        menu.Items.Add(DesktopStyle.ThemeMenu(new ToolStripMenuItem("主题")));
         var sizes = new ToolStripMenuItem("缩放");
         foreach (int percent in Zooms)
             sizes.DropDownItems.Add(percent + "%", null, (_, _) => SetZoom(percent));
@@ -94,7 +81,7 @@ internal sealed class WidgetForm : Form
         menu.Opening += (_, _) =>
         {
             foreach (var item in menu.Items.OfType<ToolStripMenuItem>())
-                item.Checked = item.Text == LayoutName || item.Text == (Silk ? "光弦 · 38%" : "月蚀 · 35%");
+                item.Checked = item.Text == LayoutName;
             foreach (ToolStripMenuItem item in sizes.DropDownItems) item.Checked = item.Text == _zoom + "%";
         };
         ContextMenuStrip = menu;
@@ -114,23 +101,8 @@ internal sealed class WidgetForm : Form
 
     private void Remember()
     {
-        if (_positionFile == null || !Visible || _panelOpen) return;
-        try
-        {
-            Directory.CreateDirectory(Path.GetDirectoryName(_positionFile)!);
-            File.WriteAllText(_positionFile + ".tmp", JsonSerializer.Serialize(new Placement(LayoutName, Silk, _zoom, Left, Top)));
-            File.Move(_positionFile + ".tmp", _positionFile, true);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        { PilotState.Notify("无法存储桌面位置", true); }
-    }
-
-    internal void SetTheme(bool silk)
-    {
-        if (Silk == silk) return;
-        Silk = silk;
-        Redraw();
-        Remember();
+        if (!_remember || !Visible || _panelOpen) return;
+        new DesktopStyle(LayoutName, DesktopStyle.Current.Theme, _zoom, Left, Top).Apply();
     }
 
     internal void SetZoom(int zoom)
@@ -395,8 +367,8 @@ internal sealed class WidgetForm : Form
     {
         if (!IsHandleCreated || IsDisposed || !Visible) return;
         // Hidden numbers do not affect the bitmap. Match the alpha actually used by the renderer.
-        var signature = new PaintState(LayoutName, Silk, Through, Size, Highlight, _keyboard, _panelOpen,
-            Readings.Battery, OrbitArt.HaloAlpha(Readings.HaloWatts(), Silk), Readings.Preference, Readings.BoostEnd,
+        var signature = new PaintState(LayoutName, BatteryFace.Read(), Through, Size, Highlight, _keyboard, _panelOpen,
+            Readings.Preference, Readings.BoostEnd,
             PilotClient.Writable && !PilotState.Sending, PilotState.Error, Hint(),
             ShowReadout ? Readings.Readout : "", ShowReadout && Detail ? string.Join('|', Details()) : "");
         if (signature == _last) return;
@@ -421,8 +393,7 @@ internal sealed class WidgetForm : Form
             else g.FillRectangles(hitTest, _targets);
         }
         var disc = _targets[Disc];
-        OrbitArt.Disc(g, disc, Readings.Battery, Readings.HaloWatts(), Silk);
-        if (ShowReadout) OrbitDiscView.DrawReadout(g, disc);
+        BatteryFace.Read().Draw(g, disc, ShowReadout);
         for (int i = 0; i < Count; i++)
         {
             var bounds = _targets[i];

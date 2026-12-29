@@ -41,18 +41,18 @@ internal static class Program
                     if (!preview) PilotState.Demo(342, 78);
                     foreach (string layout in new[] { "标准", "极简", "详细", "光弦" })
                     {
-                        widget.SetTheme(layout == "光弦");
+                        DesktopStyle.SelectTheme(layout == "光弦" ? OrbitTheme.Silk : OrbitTheme.Eclipse);
                         widget.SetLayout(layout == "光弦" ? "标准" : layout);
                         using var display = widget.Render(true);
                         display.Save(Path.Combine(args[1], layout + ".png"));
                     }
                     widget.SetLayout("详细");
-                    widget.SetTheme(false);
+                    DesktopStyle.SelectTheme(OrbitTheme.Eclipse);
                     widget.AccessibilityObject.GetChild(3)!.DoDefaultAction();
                     using (var expanded = widget.Render(true)) expanded.Save(Path.Combine(args[1], "expanded.png"));
                     widget.AccessibilityObject.GetChild(3)!.DoDefaultAction();
                     PilotState.Demo(42, 12);
-                    widget.SetTheme(false);
+                    DesktopStyle.SelectTheme(OrbitTheme.Eclipse);
                     widget.SetLayout("极简");
                     using (var low = widget.Render(true)) low.Save(Path.Combine(args[1], "low.png"));
                     PilotState.Restore(original);
@@ -291,6 +291,7 @@ internal static class PilotState
         Changed?.Invoke();
     }
     public static event Action? Changed;
+    internal static void RefreshAppearance() => Changed?.Invoke();
     private static DateTime _read;
     public static void RefreshSync()
     {
@@ -510,6 +511,8 @@ internal static class PilotState
             }
             var options = (Data["Options"]?.Deserialize<PilotOptions>() ?? new()).Merge(change, PreviewBase);
             Data["Options"] = JsonSerializer.SerializeToNode(options);
+            if (change.TryGetProperty("ChargeLimit", out _))
+                diagnostics["ChargeLimit"] = options.ChargeLimit == 0 ? 80 : options.ChargeLimit;
             if (change.TryGetProperty("LocationMode", out _) || change.TryGetProperty("HomeWifiSsid", out _))
             {
                 string ssid = Get("WifiSsid", "");
@@ -585,6 +588,8 @@ internal sealed class TrayApp : ApplicationContext
 
     public TrayApp(bool compare, string? previewWindow = null, bool through = false)
     {
+        DesktopStyle.Load(PilotState.PreviewMode || !Environment.UserInteractive ? null :
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "RogxPowerDaemon", "widget.json"));
         var menu = Eclipse.Menu();
         var glyphImages = new List<Bitmap>();
         menu.Disposed += (_, _) => { foreach (var image in glyphImages) image.Dispose(); };
@@ -614,9 +619,8 @@ internal sealed class TrayApp : ApplicationContext
         var layouts = Entry(OrbitGlyph.Grid, "组件布局", (_, _) => { });
         foreach (string name in WidgetForm.Layouts)
             layouts.DropDownItems.Add(name, null, (_, _) => ShowWidget().SetLayout(name));
-        var eclipse = Entry(OrbitGlyph.Moon, "月蚀 · 35%", (_, _) => ShowWidget().SetTheme(false));
-        var silk = Entry(OrbitGlyph.Waves, "光弦 · 38%", (_, _) => ShowWidget().SetTheme(true));
-        menu.Items.AddRange(new ToolStripItem[] { widgetEntry, passEntry, layouts, eclipse, silk, new ToolStripSeparator() });
+        var themes = DesktopStyle.ThemeMenu(Entry(OrbitGlyph.Sun, "主题", (_, _) => { }));
+        menu.Items.AddRange(new ToolStripItem[] { themes, widgetEntry, passEntry, layouts, new ToolStripSeparator() });
         menu.Opening += (_, _) =>
         {
             bool shown = Visible(_widget);
@@ -624,8 +628,6 @@ internal sealed class TrayApp : ApplicationContext
             passEntry.Enabled = shown;
             passEntry.Text = _widget?.Through == true ? "恢复鼠标操作" : "启用鼠标穿透";
             foreach (ToolStripMenuItem entry in layouts.DropDownItems) entry.Checked = entry.Text == _widget?.LayoutName;
-            eclipse.Checked = _widget is { Silk: false };
-            silk.Checked = _widget is { Silk: true };
         };
         var tasks = Entry(OrbitGlyph.Chart, "计量同一应用的重复任务", (_, _) => { });
         tasks.DropDownItems.Add(Entry(OrbitGlyph.Play, "开始 · 离电，开启学习，固定手动档", (_, _) => Style.Send(new { Task = "start" })));

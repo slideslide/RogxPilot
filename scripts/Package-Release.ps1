@@ -4,7 +4,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = '3.1.1',
+    [string]$Version = '3.1.2',
     [string]$OutputDir = '',
     [string]$DotnetPath = 'C:\Program Files\dotnet\dotnet.exe'
 )
@@ -29,20 +29,39 @@ if (Test-Path -LiteralPath $stageDir) {
 if (Test-Path -LiteralPath $zipPath) { Remove-Item -LiteralPath $zipPath -Force }
 New-Item -ItemType Directory -Force -Path $stageDir, (Join-Path $stageDir 'daemon'), (Join-Path $stageDir 'probe'), (Join-Path $stageDir 'Pilot'), (Join-Path $stageDir 'scripts'), (Join-Path $stageDir 'Pilot\design') | Out-Null
 
+# Keep ordinary builds (including their embedded debug paths) out of release packaging.
+$publishFlags = @('-c', 'Release', '-r', 'win-x64', '--self-contained', 'false', '--nologo',
+    '-p:IntermediateOutputPath=obj/pack/', '-p:OutputPath=bin/pack/', '-p:DebugType=None', '-p:DebugSymbols=false')
 Write-Host "Publishing RogxPowerDaemon ($Version)..."
-& $DotnetPath publish (Join-Path $repoRoot 'src\RogxPowerDaemon.csproj') -c Release -r win-x64 --self-contained false --nologo -o (Join-Path $stageDir 'daemon')
+& $DotnetPath publish (Join-Path $repoRoot 'src\RogxPowerDaemon.csproj') @publishFlags -o (Join-Path $stageDir 'daemon')
 if ($LASTEXITCODE -ne 0) { throw "daemon publish failed: $LASTEXITCODE" }
 
 Write-Host "Publishing RogxPower.UserProbe ($Version)..."
-& $DotnetPath publish (Join-Path $repoRoot 'userprobe\RogxPower.UserProbe.csproj') -c Release -r win-x64 --self-contained false --nologo -o (Join-Path $stageDir 'probe')
+& $DotnetPath publish (Join-Path $repoRoot 'userprobe\RogxPower.UserProbe.csproj') @publishFlags -o (Join-Path $stageDir 'probe')
 if ($LASTEXITCODE -ne 0) { throw "probe publish failed: $LASTEXITCODE" }
 
 Write-Host "Publishing Pilot ($Version)..."
-& $DotnetPath publish (Join-Path $repoRoot 'Pilot\Pilot.csproj') -c Release -r win-x64 --self-contained false --nologo -o (Join-Path $stageDir 'Pilot')
+& $DotnetPath publish (Join-Path $repoRoot 'Pilot\Pilot.csproj') @publishFlags -o (Join-Path $stageDir 'Pilot')
 if ($LASTEXITCODE -ne 0) { throw "pilot publish failed: $LASTEXITCODE" }
 
 # Strip PDB debug symbols from distribution archive
 Get-ChildItem -LiteralPath $stageDir -Recurse -File -Filter '*.pdb' | Remove-Item -Force
+
+# Reject personal paths and embedded absolute PDB references in our binaries.
+foreach ($module in 'daemon\RogxPowerDaemon', 'probe\RogxPower.UserProbe', 'Pilot\Pilot') {
+    foreach ($suffix in '.dll', '.exe') {
+        $bytes = [IO.File]::ReadAllBytes((Join-Path $stageDir ($module + $suffix)))
+        foreach ($encoding in [Text.Encoding]::UTF8, [Text.Encoding]::Unicode) {
+            $content = $encoding.GetString($bytes)
+            # Native .NET apphosts carry the SDK build server's own apphost.pdb path.
+            $localSymbols = $suffix -eq '.dll' -and $content -match '[a-z]:[\\/][^\x00\r\n]*?\.pdb\b'
+            if ($localSymbols -or $content -match '[a-z]:[\\/]users[\\/]' -or
+                $content.IndexOf($repoRoot, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                throw "程序集含本机构建路径，请检查编译参数：$module$suffix"
+            }
+        }
+    }
+}
 
 Copy-Item -LiteralPath (Join-Path $repoRoot 'README.md') -Destination (Join-Path $stageDir 'README.md') -Force
 Copy-Item -LiteralPath (Join-Path $repoRoot 'GUIDE.md') -Destination (Join-Path $stageDir 'GUIDE.md') -Force
@@ -50,7 +69,9 @@ Copy-Item -LiteralPath (Join-Path $repoRoot 'LICENSE') -Destination (Join-Path $
 Copy-Item -LiteralPath (Join-Path $repoRoot 'config.example.json') -Destination (Join-Path $stageDir 'config.example.json') -Force
 Copy-Item -LiteralPath (Join-Path $repoRoot 'Pilot\INTEGRATION.md') -Destination (Join-Path $stageDir 'Pilot\INTEGRATION.md') -Force
 Copy-Item -LiteralPath (Join-Path $repoRoot 'Pilot\design\README.md') -Destination (Join-Path $stageDir 'Pilot\design\README.md') -Force
-Copy-Item -Path (Join-Path $repoRoot 'Pilot\design\*.png') -Destination (Join-Path $stageDir 'Pilot\design') -Force
+foreach ($image in 'hero.png', 'networks.png', 'orbit-quick.png', 'aurora.png') {
+    Copy-Item -LiteralPath (Join-Path $repoRoot "Pilot\design\$image") -Destination (Join-Path $stageDir 'Pilot\design')
+}
 Copy-Item -Path (Join-Path $repoRoot 'scripts\Install-RogxPilot.ps1'), (Join-Path $repoRoot 'scripts\Uninstall-RogxPilot.ps1') -Destination (Join-Path $stageDir 'scripts') -Force
 
 $forbiddenNames = @('config.json', 'state.json', 'options.json', 'operator.sid', 'ZenStates-Core.dll', 'PresentMon.exe', 'PresentMon.dll', 'PawnIO.sys', 'PawnIOLib.dll')

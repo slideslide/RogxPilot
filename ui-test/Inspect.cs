@@ -99,7 +99,7 @@ internal static class Inspect
     private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
     static void AutomationChecks(CenterForm form, string page)
     {
-        var items = Visible(form).Where(c => c is OrbitButton or OrbitDiscView or QuietSwitch || c.AccessibleRole == AccessibleRole.ComboBox)
+        var items = Visible(form).Where(c => c is OrbitButton or OrbitDiscView or QuietSwitch or ChargeSlider || c.AccessibleRole == AccessibleRole.ComboBox)
             .Select(c => (Handle: c.Handle, Name: c.AccessibleName, Enabled: c.Enabled, Role: c.AccessibleRole.ToString())).ToArray();
         var inspect = Task.Run(() =>
         {
@@ -345,6 +345,7 @@ internal static class Inspect
             PilotState.Data.Remove("History");
             PilotState.Notify("");
             Snap(form, "ac");
+            ChargeTests(form);
             PilotState.Data["ActiveScenario"] = "Home_AC_Closed";
             PilotState.Data["LidOpen"] = false;
             PilotState.Data["AppliedPpt"] = "35/45/55W";
@@ -452,6 +453,12 @@ internal static class Inspect
             }
         w.SetZoom(100);
         w.SetLayout("标准");
+        DesktopStyle.SelectTheme(OrbitTheme.Aurora);
+        Capture(w, "aurora-battery");
+        root.GetChild(4)!.DoDefaultAction();
+        Capture(w, "aurora-readout");
+        root.GetChild(4)!.DoDefaultAction();
+        DesktopStyle.SelectTheme(OrbitTheme.Eclipse);
         root.GetChild(3)!.DoDefaultAction();
         root.GetChild(6)!.DoDefaultAction();
         var until = Readings.BoostEnd;
@@ -485,11 +492,97 @@ internal static class Inspect
         Capture(w, "full");
         PilotState.InitializePreview();
     }
+    static void ChargeTests(CenterForm form)
+    {
+        var slider = Field<ChargeSlider>(form, "_chargeSlider");
+        var automatic = Field<Button>(slider, "_automatic");
+        int Revision() => PilotState.GetInt("ConfigRevision");
+        int Limit() => PilotState.GetInt("Options.ChargeLimit");
+        void Pointer(string action, int percent)
+        {
+            int margin = UiScale.Units(slider, 14);
+            int x = margin + (int)Math.Round((slider.Width - 2 * margin) * (percent - 60) / 40d);
+            Call(slider, "OnMouse" + action, new MouseEventArgs(MouseButtons.Left, 1, x, slider.Height / 2, 0));
+        }
+        Check(slider.Visible && slider.Enabled && !Field<HistoryGraph>(form, "_overviewGraph").Visible, "AC replaces chart");
+        if (UiScale.Units(form, 100) == 175 || UiScale.PreviewFactor == 1) AutomationChecks(form, "charge");
+        int rev = Revision();
+        Pointer("Down", 80);
+        for (int i = 81; i <= 92; i++) Pointer("Move", i);
+        PilotState.Notify("");
+        Check(Revision() == rev && Limit() == 80 && slider.AccessibleDescription!.StartsWith("92%"), "charge preview survives heartbeat");
+        DesktopStyle.SelectTheme(OrbitTheme.Silk);
+        Pump(form);
+        Snap(form, "charge-silk");
+        DesktopStyle.SelectTheme(OrbitTheme.Aurora);
+        Pump(form);
+        Snap(form, "charge-aurora");
+        Check(BatteryFace.Read() is { Charging: true, Limit: 80, Percent: 78 }, "aurora uses measured charging and accepted cap during preview");
+        DesktopStyle.SelectTheme(OrbitTheme.Eclipse);
+        Pointer("Up", 92);
+        Check(Revision() == ++rev && Limit() == 92, "drag commits exactly once");
+        DesktopStyle.SelectTheme(OrbitTheme.Aurora);
+        Check(BatteryFace.Read().Limit == 92, "aurora moves marker after acceptance");
+        form.SelectPage(1);
+        Pump(form);
+        Check(Field<Button>(form, "_charge").Text == "92%", "charge editor follows accepted drag");
+        form.SelectPage(0);
+        PilotState.Notify("");
+        Pump(form);
+        Snap(form, "aurora-ac");
+        DesktopStyle.SelectTheme(OrbitTheme.Eclipse);
+        Pointer("Down", 78);
+        Key(form, Keys.Escape);
+        Pointer("Up", 65);
+        Pointer("Down", 84);
+        Call(slider, "OnMouseCaptureChanged", EventArgs.Empty);
+        Pointer("Up", 90);
+        Check(Revision() == rev && Limit() == 92, "escape and lost capture cancel");
+        Pointer("Down", 81);
+        PilotState.Data["PowerSource"] = "BAT";
+        PilotState.Notify("");
+        Pointer("Up", 82);
+        Check(!slider.Visible && Revision() == rev, "power transition cancels charge edit");
+        PilotState.Data["PowerSource"] = "PD";
+        PilotState.Notify("");
+        var connected = PilotState.Data;
+        Pointer("Down", 85);
+        CallStatic("SetUnavailable", SnapshotAgeState.Stale, null!);
+        Pointer("Up", 85);
+        Check(!slider.Visible && !Readings.Connected, "stale data cancels edit");
+        PilotState.Restore(connected);
+        PilotState.Notify("");
+        Check(Revision() == rev && Limit() == 92, "reconnect preserves limits");
+        Pointer("Down", 74);
+        PilotState.Data["ConfigRevision"] = ++rev;
+        PilotState.Notify("");
+        Pointer("Up", 74);
+        Check(Revision() == rev && Limit() == 92, "changed settings cancel edit");
+        Pointer("Down", 72);
+        Pointer("Up", 105);
+        Check(Limit() == 100 && Revision() == ++rev, "PD clamps high");
+        Pointer("Down", 72);
+        Pointer("Up", 55);
+        Check(Limit() == 60 && Revision() == ++rev, "PD clamps low");
+        for (int i = 0; i < 3; i++) Call(slider, "OnKeyDown", new KeyEventArgs(Keys.Right));
+        Check(Revision() == rev, "key repeat is local");
+        Call(slider, "OnKeyUp", new KeyEventArgs(Keys.Right));
+        Check(Limit() == 63 && Revision() == ++rev, "release applies keyboard edit");
+        automatic.PerformClick();
+        Check(Limit() == 0 && Revision() == ++rev && !automatic.Enabled, "restore automatic");
+        PilotState.Data["PowerSource"] = "AC";
+        PilotState.Notify("");
+        Pointer("Down", 80);
+        Pointer("Up", 80);
+        Check(Limit() == 80 && Revision() == ++rev && automatic.Enabled, "pin automatic value");
+        PilotState.Notify("");
+    }
+
     static void MenuTests()
     {
-        static void CaptureMenu(ToolStripDropDown menu, string name)
+        using var font = new Font(SystemFonts.MenuFont!.FontFamily, SystemFonts.MenuFont.Size * UiScale.PreviewFactor);
+        void CaptureMenu(ToolStripDropDown menu, string name)
         {
-            using var font = new Font(SystemFonts.MenuFont!.FontFamily, SystemFonts.MenuFont.Size * UiScale.PreviewFactor);
             menu.Font = font;
             _ = menu.Handle;
             Eclipse.LayoutMenu(menu);
@@ -513,8 +606,30 @@ internal static class Inspect
             Call(menu, "OnOpening", new System.ComponentModel.CancelEventArgs());
             ToolStripMenuItem Entry(string title) => menu.Items.OfType<ToolStripMenuItem>().Single(item => item.Text == title);
             Check(!Entry("启用鼠标穿透").Enabled, "through gated while hidden");
-            Check(menu.Items.Count == 12 && Entry("家庭网络").Enabled, "tray networks shortcut");
+            Check(menu.Items.Count == 11 && Entry("家庭网络").Enabled, "tray networks shortcut");
             CaptureMenu(menu, "tray");
+            void Theme(ToolStripDropDown choices, int index)
+            {
+                Call(choices, "OnOpening", new System.ComponentModel.CancelEventArgs());
+                var items = choices.Items.OfType<ThemeChoice>().ToArray();
+                Check(items.Length == 3 && items[index].Checked && items.Count(x => x.Checked) == 1 &&
+                    items.All(x => x.Text is "月蚀" or "光弦" or "极光"), "theme selection " + index);
+            }
+            var themes = Entry("主题").DropDown;
+            Theme(themes, 0);
+            CaptureMenu(themes, "tray-themes");
+            foreach (var item in themes.Items.OfType<ThemeChoice>())
+                Check(item.Width >= UiScale.Units(themes, 150) && item.Height >= UiScale.Units(themes, 68), "theme preview bounds " + item.Size);
+            int revision = PilotState.GetInt("ConfigRevision");
+            themes.Items[1].PerformClick();
+            Theme(themes, 1);
+            Check(DesktopStyle.Current.Theme == OrbitTheme.Silk && Field<WidgetForm?>(app, "_widget") == null &&
+                PilotState.GetInt("ConfigRevision") == revision, "theme does not open widget or submit settings");
+            themes.Items[2].PerformClick();
+            Theme(themes, 2);
+            CaptureMenu(themes, "tray-aurora");
+            themes.Items[0].PerformClick();
+            Theme(themes, 0);
             CaptureMenu(Entry("组件布局").DropDown, "tray-layout");
             var tasks = Entry("计量同一应用的重复任务");
             Call(tasks.DropDown, "OnOpening", new System.ComponentModel.CancelEventArgs());
@@ -525,7 +640,19 @@ internal static class Inspect
         using var widget = new WidgetForm();
         var widgetMenu = widget.ContextMenuStrip!;
         Call(widgetMenu, "OnOpening", new System.ComponentModel.CancelEventArgs());
-        Check(widgetMenu.Items.OfType<ToolStripMenuItem>().Count(x => x.Checked) == 2, "layout theme checked");
+        Check(widgetMenu.Items.OfType<ToolStripMenuItem>().Count(x => x.Checked) == 1, "layout checked");
+        var widgetThemes = widgetMenu.Items.OfType<ToolStripMenuItem>().Single(x => x.Text == "主题").DropDownItems;
+        var preference = Path.Combine(path, "sample-style.json");
+        File.WriteAllText(preference, """{"Layout":"极简","Silk":false,"Zoom":115,"X":13,"Y":27}""");
+        DesktopStyle.Load(preference);
+        widgetThemes[1].PerformClick();
+        DesktopStyle.Load(preference);
+        Check(DesktopStyle.Current == new DesktopStyle("极简", OrbitTheme.Silk, 115, 13, 27), "theme saved with legacy placement");
+        widgetThemes[2].PerformClick();
+        DesktopStyle.Load(preference);
+        Check(DesktopStyle.Current == new DesktopStyle("极简", OrbitTheme.Aurora, 115, 13, 27), "aurora remembered");
+        widgetThemes[0].PerformClick();
+        DesktopStyle.Load(null);
         CaptureMenu(widgetMenu, "widget-menu");
         using var controls = new CenterForm(false);
         var choice = Field<Control>(controls, "_tier");

@@ -206,6 +206,146 @@ internal static class OrbitArt
         }
         g.Restore(state);
     }
+    // The veil is static. Moving the light boundary and the charge marker only composites the cached image.
+    private const int AuroraSize = 640;
+    private static readonly Lazy<int[][]> AuroraTexture = new(CreateAurora);
+    private static Bitmap? _litAurora;
+    private static int _litPhase = -2;
+
+    private static Bitmap LitAurora(int phase)
+    {
+        if (_litAurora != null && _litPhase == phase) return _litAurora;
+        const int size = AuroraSize;
+        var image = new Bitmap(size, size, PixelFormat.Format32bppPArgb);
+        var data = image.LockBits(new Rectangle(0, 0, size, size), ImageLockMode.WriteOnly, image.PixelFormat);
+        try
+        {
+            var gain = new int[size];
+            float boundary = .03f + .0094f * phase;
+            for (int x = 0; x < size; x++)
+            {
+                float t = Math.Clamp(.5f + (x / (float)size - boundary) / .18f, 0, 1);
+                float brightness = phase <= 0 ? .2f : phase == 100 ? 1 : 1 - .8f * t * t * (3 - 2 * t);
+                gain[x] = (int)Math.Round(256 * brightness);
+            }
+            var row = new int[size];
+            var texture = AuroraTexture.Value;
+            for (int y = 0; y < size; y++)
+            {
+                for (int x = 0; x < size; x++)
+                {
+                    int color = texture[y][x];
+                    int light = gain[x];
+                    int red = ((color >> 16) & 255) * light >> 8;
+                    int green = ((color >> 8) & 255) * light >> 8;
+                    int blue = (color & 255) * light >> 8;
+                    int alpha = Math.Max(red, Math.Max(green, blue));
+                    row[x] = (alpha << 24) | (red << 16) | (green << 8) | blue;
+                }
+                Marshal.Copy(row, 0, data.Scan0 + y * data.Stride, size);
+            }
+        }
+        finally { image.UnlockBits(data); }
+        _litAurora?.Dispose();
+        _litAurora = image;
+        _litPhase = phase;
+        return image;
+    }
+
+    private static int[][] CreateAurora()
+    {
+        const int size = AuroraSize;
+        var texture = new int[size][];
+        for (int y = 0; y < size; y++)
+        {
+            var row = texture[y] = new int[size];
+            float height = .62f - y / (float)size;
+            if (height > .57f || height < -.28f) continue;
+            float sky = Math.Clamp((.55f - height) / .17f, 0, 1);
+            bool reflection = height < 0;
+            for (int x = 0; x < size; x++)
+            {
+                float u = x / (float)size;
+                float ripple = Noise(9 * u, y * .88f);
+                float v = reflection ? -height * 1.82f + .09f * (ripple - .5f) : height;
+                float envelope = MathF.Sin(u * MathF.PI);
+                float fold = MathF.Sin(6.2f * u - .64f);
+                float arc = .064f + envelope * (.16f + .065f * fold - .085f * MathF.Sin(10 * u + .23f));
+                float width = .021f + .13f * envelope;
+                float t = (v - arc) / width;
+                float weave = .36f * Noise(u * 70, t * 3) + .64f * Noise(u * 230, t);
+                float light = MathF.Exp(-1.2f * MathF.Abs(t)) * (.32f + .44f * weave);
+                float ridge = 0;
+                for (int layer = 0; layer < 3; layer++)
+                {
+                    float f = u + layer * .043f;
+                    float wave = MathF.Sin(f * 10 - layer * 1.8f + .4f);
+                    float z = .05f + envelope * (.19f - .051f * layer - .113f * wave + .034f * MathF.Sin(15 * f));
+                    float d = (v - z) / width;
+                    float strand = .5f + .5f * MathF.Cos(65 * MathF.Log(1 + MathF.Abs(d)));
+                    float shade = d < 0 ? 10 : 3.7f;
+                    light += (.13f + .29f * strand) * MathF.Exp(-MathF.Abs(d) * shade);
+                    ridge += MathF.Exp(-MathF.Abs(d) * 92) * (1 - layer * .19f);
+                }
+                float glimmer = MathF.Exp(-MathF.Abs(height) * 21);
+                float fade = envelope * (reflection ? (.05f + .29f * ripple) * Math.Clamp(1 + height * 4, 0, 1) : sky * sky);
+                float glow = fade * (light + .21f * glimmer);
+                float white = fade * (.52f * ridge + .36f * glow * glow);
+                float violet = Math.Clamp(.94f - 1.55f * u + v, 0, 1);
+                int red = (int)Math.Clamp(255 * (glow * (.04f + .44f * violet) + white), 0, 255);
+                int green = (int)Math.Clamp(255 * (glow * (1.04f - .79f * violet) + white), 0, 255);
+                int blue = (int)Math.Clamp(255 * (glow * (.71f + .65f * violet) + white), 0, 255);
+                row[x] = (red << 16) | (green << 8) | blue;
+            }
+        }
+        return texture;
+    }
+
+    internal static void Aurora(Graphics g, RectangleF bounds, float? battery, int limit, bool charging, bool expanded)
+    {
+        float side = Math.Min(bounds.Width, bounds.Height);
+        if (side < 4) return;
+        var state = g.Save();
+        g.SmoothingMode = SmoothingMode.AntiAlias;
+        float left = bounds.Left + (bounds.Width - side) / 2;
+        float top = bounds.Top + (bounds.Height - side) / 2 - (expanded ? .09f * side : 0);
+        float horizon = top + .62f * side;
+        float start = left + side * .03f, width = side * .94f;
+        float x = start + width * (battery ?? 0) / 100;
+        var texture = LitAurora((int)Math.Round(battery ?? -1));
+        g.DrawImage(texture, new RectangleF(left, top, side, side));
+        Color ice = battery <= 20 ? Style.Amber : Color.FromArgb(193, 255, 246);
+        float fine = Math.Max(1, .003f * side);
+        using var line = new Pen(Color.FromArgb(78, ice), fine);
+        g.DrawLine(line, start, horizon, start + width, horizon);
+        if (battery.HasValue)
+        {
+            line.Color = Color.FromArgb(187, ice);
+            g.DrawLine(line, start, horizon, x, horizon);
+            float r = side * (charging ? .085f : .048f);
+            using var path = new GraphicsPath();
+            path.AddEllipse(x - r, horizon - r, r * 2, r * 2);
+            using var halo = new PathGradientBrush(path)
+            {
+                CenterColor = ice, SurroundColors = new[] { Color.FromArgb(0, ice) },
+                Blend = new Blend { Positions = new[] { 0f, .4f, .8f, 1f }, Factors = new[] { 0f, .08f, .36f, 1f } }
+            };
+            g.FillPath(halo, path);
+            g.DrawLine(line, x, horizon - r * .55f, x, horizon + r * .55f);
+            Dot(g, new PointF(x, horizon), Math.Max(1.6f, side * .009f), Color.White);
+            if (charging) Draw(g, OrbitGlyph.Bolt, new RectangleF(x - side * .035f, horizon - r - side * .086f, side * .07f, side * .07f), ice);
+        }
+        if (limit is >= 50 and <= 100)
+        {
+            float cap = start + width * limit / 100;
+            float mark = Math.Max(2, .014f * side);
+            float y = horizon + side * .087f;
+            using var ink = new SolidBrush(Style.Fg);
+            g.FillPolygon(ink, new[] { new PointF(cap, y), new PointF(cap - mark, y + mark * 1.4f), new PointF(cap + mark, y + mark * 1.4f) });
+        }
+        g.Restore(state);
+    }
+
     internal static void Draw(Graphics g, OrbitGlyph glyph, RectangleF bounds, Color color)
     {
         if (bounds.Width <= 0 || bounds.Height <= 0) return;

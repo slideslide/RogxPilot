@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-    安装或初始化 ROGX Pilot / RogxPowerDaemon 3.1.1。
+    安装或初始化 ROGX Pilot / RogxPowerDaemon。
 .DESCRIPTION
     支持多家庭 Wi-Fi SSID、位置判定模式、有线视作在家、充电上限与亮度上限引导配置，
     设置目录 ACL、写入 operator.sid、执行 preflight 预检并注册服务和登录任务。

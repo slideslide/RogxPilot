@@ -64,6 +64,14 @@ internal static class Eclipse
             foreach (ToolStripMenuItem entry in menu.Items.OfType<ToolStripMenuItem>())
             {
                 entry.Padding = Padding.Empty;
+                if (entry is ThemeChoice)
+                {
+                    entry.AutoSize = false;
+                    int width = Math.Max(U(174), U(122) + TextRenderer.MeasureText(entry.Text, entry.Font).Width);
+                    entry.Size = new Size(width, Math.Max(U(72), entry.Font.Height + U(12)));
+                    menu.MinimumSize = new Size(width + 1, 0);
+                    continue;
+                }
                 int height = entry.GetPreferredSize(Size.Empty).Height;
                 int vertical = Math.Max(0, U(44) - height);
                 entry.Padding = new Padding(0, vertical / 2, 0, vertical - vertical / 2);

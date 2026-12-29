@@ -65,10 +65,28 @@ internal class OrbitButton : Button
     }
 }
 
+internal readonly record struct BatteryFace(OrbitTheme Theme, float? Percent, int Light, int Limit, bool Charging)
+{
+    internal static BatteryFace Read()
+    {
+        var theme = DesktopStyle.Current.Theme;
+        if (theme == OrbitTheme.Aurora)
+            return new(theme, Readings.Battery, 0, Readings.External ? PilotState.GetInt("Diagnostics.ChargeLimit") : 0, Readings.ChargingWatts > 0);
+        return new(theme, Readings.Battery, OrbitArt.HaloAlpha(Readings.HaloWatts(), theme == OrbitTheme.Silk), 0, false);
+    }
+
+    internal void Draw(Graphics g, RectangleF bounds, bool expanded)
+    {
+        if (Theme == OrbitTheme.Aurora) OrbitArt.Aurora(g, bounds, Percent, Limit, Charging, expanded);
+        else OrbitArt.Disc(g, bounds, Percent, Readings.HaloWatts(), Theme == OrbitTheme.Silk);
+        if (expanded) OrbitDiscView.DrawReadout(g, bounds);
+    }
+}
+
 internal sealed class OrbitDiscView : Control
 {
     private bool _hover, _pinned;
-    private float? _charge, _watts;
+    private BatteryFace _face;
     private string _readout = "";
     internal bool ShowReadings => _hover || _pinned || Focused && ShowFocusCues;
     internal OrbitDiscView()
@@ -84,13 +102,10 @@ internal sealed class OrbitDiscView : Control
     }
     internal void RefreshReading()
     {
-        var charge = Readings.Battery;
-        float? watts = Readings.HaloWatts();
+        var face = BatteryFace.Read();
         string readout = Readings.Readout;
-        if (charge != _charge || OrbitArt.HaloAlpha(watts) != OrbitArt.HaloAlpha(_watts) ||
-            ShowReadings && readout != _readout) Invalidate();
-        _charge = charge;
-        _watts = watts;
+        if (_face != face || ShowReadings && readout != _readout) Invalidate();
+        _face = face;
         _readout = readout;
         AccessibleDescription = readout;
     }
@@ -117,9 +132,8 @@ internal sealed class OrbitDiscView : Control
     {
         var g = e.Graphics;
         g.SmoothingMode = SmoothingMode.AntiAlias;
-        OrbitArt.Disc(g, ClientRectangle, _charge, _watts);
+        _face.Draw(g, ClientRectangle, ShowReadings);
         if (Focused && ShowFocusCues) OrbitArt.FocusArc(g, ClientRectangle, Style.Fg);
-        if (ShowReadings) DrawReadout(g, ClientRectangle);
     }
 
     internal static void DrawReadout(Graphics g, RectangleF disc)
@@ -127,6 +141,11 @@ internal sealed class OrbitDiscView : Control
         float side = Math.Min(disc.Width, disc.Height);
         float factor = Math.Clamp(side / 235f, .87f, 2.8f);
         float x = disc.Left + disc.Width / 2, y = disc.Top + disc.Height / 2;
+        if (DesktopStyle.Current.Theme == OrbitTheme.Aurora)
+        {
+            y += side * .266f;
+            factor = Math.Min(side / 182, factor);
+        }
         using var title = new Font("Segoe UI", factor * 19, FontStyle.Regular, GraphicsUnit.Pixel);
         using var body = new Font("Microsoft YaHei UI", factor * 12, GraphicsUnit.Pixel);
         using var middle = new StringFormat { Alignment = StringAlignment.Center, LineAlignment = StringAlignment.Center };

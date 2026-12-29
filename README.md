@@ -1,26 +1,34 @@
 ![ROGX Pilot · 幻 X 的本地电源调度器，适用于 ROG Flow Z13 GZ302EA](Pilot/design/hero.png)
 
 <p align="center">
-  <strong><a href="https://github.com/slideslide/RogxPilot/releases/download/v3.1.1/RogxPilot-v3.1.1-win-x64.zip">下载 v3.1.1 · Windows x64</a></strong> &nbsp; · &nbsp;
-  <a href="https://github.com/slideslide/RogxPilot/releases/download/v3.1.1/SHA256SUMS.txt">SHA-256</a> &nbsp; · &nbsp;
+  <strong><a href="https://github.com/slideslide/RogxPilot/releases/download/v3.1.2/RogxPilot-v3.1.2-win-x64.zip">下载 v3.1.2 · Windows x64</a></strong> &nbsp; · &nbsp;
+  <a href="https://github.com/slideslide/RogxPilot/releases/download/v3.1.2/SHA256SUMS.txt">SHA-256</a> &nbsp; · &nbsp;
   <a href="GUIDE.md#安装升级与恢复">安装与升级</a> &nbsp; · &nbsp;
   <a href="Pilot/INTEGRATION.md">客户端手册</a> &nbsp; · &nbsp;
   <a href="https://github.com/slideslide/RogxPilot/issues">反馈问题</a>
 </p>
 
-回到家，连上 Wi-Fi，插上原装电源。出门，拔电，合盖。**ROGX Pilot** 用位置、供电和开合盖状态选择 12 种场景。打开托盘能改偏好，进控制中心能追到一次调度的原因、请求值和硬件读回。
+**ROGX Pilot** 是为 ROG 幻 X（GZ302EA）打造的 Windows 电源调度器。连上家里的 Wi-Fi、换用 PD 充电器或拔电出门时，Pilot 会按位置、供电和开合盖状态切换策略。所有设置和学习记录都留在本机。
 
-## 先在桌面试一下
+## 从托盘开始
 
-下载并校验 ZIP，解压后在目录里运行。预览使用模拟数据和内存设置，只需 Windows x64 与 [.NET 8 桌面运行时](https://dotnet.microsoft.com/download/dotnet/8.0)。
+左键打开快捷面板。选叶片偏向续航，选双波保持均衡，选闪电优先性能。右键打开**主题**，在月蚀、光弦和极光之间切换。
+
+![极光主题下的控制中心，当前电量 78%，充电上限 92%](Pilot/design/aurora.png)
+
+**极光**把电量画在地平线上。亮星是当前电量，星上方的闪电表示正在充电。接电时，白色三角标出已确认的充电上限。打开**控制中心 → 概览**，拖动右侧滑杆，松手后提交。点「恢复自动」跟随当前场景。
+
+## 先试用，再安装
+
+下载并校验 ZIP，解压后在该目录运行下面的命令。预览使用演示数据，只需 Windows x64 与 [.NET 8 桌面运行时](https://dotnet.microsoft.com/download/dotnet/8.0)。
 
 ```powershell
-.\Pilot\Pilot.exe --preview networks
+.\Pilot\Pilot.exe --preview quick
 ```
 
-把 `networks` 换成 `quick`、`center` 或 `widget`，可直接进入快捷面板、控制中心或桌面组件。右键托盘退出预览。
+把 `quick` 换成 `widget`、`center` 或 `networks` 可直达桌面组件、控制中心或家庭网络。右键托盘退出预览。
 
-> **实机控制** 已验证幻 X GZ302EA · Ryzen AI Max+ 395。首装需 ASUS System Control Interface、PawnIO 与匹配的 ZenStates-Core。发布包未签名，硬件驱动需单独准备。请先阅读[首装步骤与回退方法](GUIDE.md#安装升级与恢复)。
+> **硬件控制** 适用于 GZ302EA · Ryzen AI Max+ 395。需 ASUS System Control Interface、PawnIO 与匹配的 ZenStates-Core。发布包未签名，硬件依赖需单独准备。[首装与升级](GUIDE.md#安装升级与恢复)
 
 ## 哪些 Wi-Fi 算在家？
 
@@ -34,25 +42,15 @@
 
 首次安装可用 `-ConfigureWifiLater`，之后从托盘添加。自动模式下，空名单且有线判定关闭时会按外出处理，首次合盖前请确认当前判定。[位置优先级、容量与隐私](GUIDE.md#家庭网络)
 
-## 调度器里有什么
+## 调度与诊断
 
-| 入口 | 可以观察和控制的内容 |
+| 功能 | 能看到什么 |
 | --- | --- |
-| **Orbit** · 托盘与桌面 | 月蚀或光弦。静息看弧长与选中点，悬停、触控或键盘聚焦读准确数值。组件按需启用 |
-| **场景** · 2 × 3 × 2 | 在家和外出，原装电源、PD 和电池，开盖与合盖。可预览单个场景，再提交偏置 |
-| **核心与电池** | 逐核 CO、硬件 CC6、APU FAST、整机放电与续航趋势。逐核调校默认关闭，需按芯片验证 |
-| **应用与历史** | 纠正应用分类、计量固定任务、检查热保护和回退。学习、帧反馈、后台节能及软调度需主动开启 |
+| **12 个场景** | 在家或外出 × 原装电源、PD 或电池 × 开盖或合盖。可对单个场景预览并调整功耗偏置 |
+| **功耗与休眠** | 整机放电、APU FAST、逐核功率与硬件 CC6。查看目标值、固件读回与当前控制权 |
+| **应用策略** | 纠正应用分类，记录固定任务的能耗。学习、帧反馈、后台节能和软调度按需开启 |
+| **稳定性** | 查看逐核 CO 请求、温度保护与异常回退。逐核调校默认关闭，需按芯片验证 |
 
-## 从源码复现
+服务负责硬件控制，普通用户探针提供活动信息，原生 WinForms 客户端通过本地管道提交设置。欢迎附上版本、机型、供电方式和复现步骤来[报告问题](https://github.com/slideslide/RogxPilot/issues)。分享截图前请遮盖网络名称。
 
-服务负责硬件写入，普通用户探针报告前台活动，WinForms 客户端通过本地管道提交带版本号的配置更改。可以单独回放场景决策，或在隔离数据下检查 175% 缩放的界面。
-
-```powershell
-dotnet build RogxPilot.sln -c Release
-dotnet run --project check -c Release --no-build -- ./check/bin/test-config.json
-dotnet run --project ui-test -c Release --no-build -- ./ui-test/bin/inspect175 175
-```
-
-提问题时请附版本、机型、供电状态与复现步骤，截图遮盖网络名。能效对照请记录亮度、刷新率、负载和采样时长，注明是整机放电还是单一功率域。
-
-[源码地图](GUIDE.md#源码地图) · [构建与回放](GUIDE.md#构建与离线验证) · [电池测量](GUIDE.md#电池测量) · [示例配置](config.example.json) · [MIT](LICENSE)
+[开发指南](https://github.com/slideslide/RogxPilot/blob/main/DEVELOPMENT.md) · [示例配置](config.example.json) · [主题与图例](Pilot/design/README.md) · [MIT](LICENSE)

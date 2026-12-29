@@ -104,6 +104,7 @@ internal sealed partial class CenterForm : Form
     private int _selectedPage;
     private OrbitPanel? _quickOrbit, _overviewOrbit;
     private HistoryGraph? _overviewGraph;
+    private ChargeSlider? _chargeSlider;
     private Action? _arrangeOverview;
     private Control? _sourceDetails;
     private FlowLayoutPanel? _overviewPage, _sourcesPage;
@@ -239,6 +240,7 @@ internal sealed partial class CenterForm : Form
 
     protected override void OnDeactivate(EventArgs e)
     {
+        _chargeSlider?.CancelEdit();
         base.OnDeactivate(e);
         // The orbit is transient. Preserve edits in a settings page and any pending acknowledgement.
         if (_quick && _selectedPage == 0 && !PilotState.Sending && WindowState == FormWindowState.Normal && !Disposing)
@@ -445,6 +447,7 @@ internal sealed partial class CenterForm : Form
     {
         if (keyData == Keys.Escape)
         {
+            if (_chargeSlider?.CancelEdit() == true) return true;
             if (_pendingRemoval != null)
             {
                 _pendingRemoval = null;
@@ -514,8 +517,9 @@ internal sealed partial class CenterForm : Form
         var scenario = Headline("OverviewScene", 9, Style.Dim);
         var remaining = Headline("OverviewEstimate", 13, Style.Fg);
         var power = Headline("OverviewPower", 10, Style.Dim);
-        _overviewGraph = new HistoryGraph { BackColor = Style.Bg, SupplyView = true };
-        summary.Controls.Add(_overviewGraph);
+        _overviewGraph = new HistoryGraph { BackColor = Style.Bg };
+        _chargeSlider = new ChargeSlider { Visible = false };
+        summary.Controls.AddRange(new Control[] { _overviewGraph, _chargeSlider });
         var impact = Headline("Impact", 10, Style.Fg);
         var action = Headline("OverviewAction", 9, Style.Dim);
         _detailsButton = (ActionButton)Style.Button("查看来源", ToggleDetails);
@@ -558,7 +562,7 @@ internal sealed partial class CenterForm : Form
             int powerHeight = HeightFor(power, 28);
             int impactHeight = HeightFor(impact, 28);
             int actionHeight = HeightFor(action, 26);
-            int graphHeight = Math.Max(U(86), _overviewGraph.Font.Height * 3 + U(22));
+            int graphHeight = Math.Max(U(112), Math.Max(_overviewGraph.Font.Height * 3 + U(22), _chargeSlider.Font.Height * 2 + U(75)));
             int minimum = sceneHeight + estimateHeight + powerHeight + graphHeight + impactHeight + actionHeight + U(92);
             int target = narrow ? U(_quick ? 340 : 370) : Math.Clamp(page.ClientSize.Height - page.Padding.Vertical, U(418), U(704));
             int h = stackedOrbit + Math.Max(minimum, target);
@@ -576,6 +580,8 @@ internal sealed partial class CenterForm : Form
             action.SetBounds(0, _detailsButton.Top - U(12) - actionHeight, w, actionHeight);
             impact.SetBounds(0, action.Top - impactHeight, w, impactHeight);
             _overviewGraph.SetBounds(0, power.Bottom + U(12), w, impact.Top - power.Bottom - U(27));
+            int height = Math.Min(_overviewGraph.Height, Math.Max(U(116), graphHeight));
+            _chargeSlider.SetBounds(0, _overviewGraph.Top + (_overviewGraph.Height - height) / 2, w, height);
         }
         _arrangeOverview = Arrange;
         foreach (var label in new[] { scenario, remaining, power, impact, action })
@@ -1440,7 +1446,7 @@ internal sealed partial class CenterForm : Form
         UpdateHeadline("OverviewEstimate", !Readings.Connected ? PilotState.SnapshotStatus : Readings.BatteryMode ? Readings.Forecast + "    ·    " + Readings.Power : Readings.Percent + "    ·    " + Readings.Supply);
         string energyAge = Node("Energy") == null ? Readings.Missing("Energy") : Readings.Age("Energy.SampledUtc");
         UpdateHeadline("OverviewPower", !Readings.Connected ? LastSample() : Readings.External
-            ? $"{ChargeLimit}    ·    {Readings.ExternalFlow}"
+            ? Readings.ExternalFlow
             : $"{Readings.Percent}    ·    {Readings.Supply}    ·    {energyAge}");
         var strongest = new[] { ("计算引擎", "ComputeBusyPercent"), ("视频引擎", "VideoBusyPercent"), ("3D 引擎", "GpuBusyPercent"), ("CPU", "CpuBusyPercent") }
             .Select(engine => (Name: engine.Item1, Value: Readings.Value(engine.Item2))).MaxBy(item => item.Value);
@@ -1449,7 +1455,10 @@ internal sealed partial class CenterForm : Form
         UpdateHeadline("OverviewAction", Readings.Connected ? $"{Readings.Action}    ·    {OwnerName}" : "");
         if (changed) _arrangeOverview?.Invoke();
         _overviewOrbit?.RefreshReading();
-        _overviewGraph?.SetHistory(Node("History"));
+        _overviewGraph!.Visible = !Readings.External;
+        _chargeSlider!.Visible = Readings.External;
+        if (Readings.External) _chargeSlider.RefreshSetting();
+        else _overviewGraph.SetHistory(Node("History"));
     }
 
     private void RefreshSources(string stamp, string decision, string lid)
