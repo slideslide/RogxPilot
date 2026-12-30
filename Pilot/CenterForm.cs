@@ -1413,7 +1413,8 @@ internal sealed partial class CenterForm : Form
         "DaemonOwned" => "Pilot 管理", "AcActive" => "奥创管理", _ => "控制权待确认"
     };
     private static string OwnerStatus => OwnerName + (GetBool("ProfileAccepted", false) ? " · 配置已接受" : " · 未确认写入");
-    private static string ChargeLimit => Readings.Value("Diagnostics.ChargeLimit") is double chargeLimit && chargeLimit is >= 50 and <= 100 ? $"充电上限 {chargeLimit:0}%" : "充电上限待确认";
+    private static string ChargeLimit => Readings.ChargeTarget is >= 60 and <= 100
+        ? $"目标 {Readings.ChargeTarget}% · {Readings.ChargeStatus}" : Readings.ChargeStatus;
 
     private static string Decision() => Readings.Decision;
 
@@ -1531,9 +1532,7 @@ internal sealed partial class CenterForm : Form
         Set("ControlMode", !Readings.Connected ? "等待状态" : $"{Readings.ModeLabel} · {Readings.Tier(Get("LoadTier"))} · {Readings.Supply}");
         Set("RefreshStatus", Readings.Value("Diagnostics.DisplayHz") is double hz && hz is >= 20 and <= 500
             ? $"{hz:0} Hz" : "等待读取显示器");
-        string cap = ChargeLimit;
-        string limit = Get("Options.ChargeLimit") switch { "0" => "自动", "—" => "—", var n => n + "%" };
-        Set("ChargeStatus", Readings.Connected && limit != "—" && cap == "充电上限 " + limit ? cap : $"{cap} · 设置 {limit}");
+        Set("ChargeStatus", ChargeLimit);
         if (_quick) return;
         Set("Decision", Decision() + " · " + CategoryName(Get("Category")), Style.Fg);
         Set("Owner", OwnerStatus);

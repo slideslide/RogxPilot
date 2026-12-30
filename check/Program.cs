@@ -107,6 +107,88 @@ Assert(usage.AllObserved && usage.Compute == 67 && usage.Video == 11, "busiest e
 var display = new ActivitySignal(0, "idle", "", "unknown", 0, false, false, false) { DisplayHz = 180, DisplaySampleMs = 10 };
 Assert(display.DisplayFresh(15010) && !display.DisplayFresh(15011) && !display.DisplayFresh(9), "display sample TTL");
 Assert(!(display with { DisplayHz = null }).DisplayFresh(10), "display readback absent");
+// A driver acknowledgement is scoped to the current power source and ownership period.
+var limitConfig = new DaemonConfig { HomeBatteryLimit = 80, AwayAcBatteryLimit = 98 };
+Assert(ChargeLimitPolicy.Resolve(limitConfig, 0, false) == 80 && ChargeLimitPolicy.Resolve(limitConfig, 0, true) == 98,
+    "automatic home and away limits");
+limitConfig.AwayAcBatteryLimit = null;
+Assert(ChargeLimitPolicy.Resolve(limitConfig, 0, false) == null && ChargeLimitPolicy.Resolve(limitConfig, 92, true) == 92,
+    "opt out of automatic management still allows an explicit limit");
+var chargePolicy = new ChargeLimitPolicy();
+var chargeWrites = new List<int>();
+int driverResult = 1;
+int RecordLimit(int limit) { chargeWrites.Add(limit); return driverResult; }
+void ChargeStep(long now, string source = "AC", int? limit = 92, BatteryMeter sample = null) =>
+    chargePolicy.Update(limit, source, now, sample, RecordLimit);
+BatteryMeter Idle(long at, int percent = 80) => Meter(0, false, false, true) with { SampleMs = at, RemainingWh = .64 * percent };
+ChargeStep(0, "BAT");
+Assert(chargePolicy.Accepted == null && chargeWrites.Count == 0, "defer battery-only request");
+ChargeStep(1000);
+ChargeStep(2000);
+Assert(chargePolicy.Accepted == 92 && chargeWrites.SequenceEqual(new[] {92}), "connect once and ignore ordinary ticks");
+ChargeStep(3000, "BAT");
+ChargeStep(4000);
+ChargeStep(5000, "PD");
+Assert(chargeWrites.SequenceEqual(new[] {92, 92, 92}), "replug and AC to PD require fresh requests");
+chargePolicy.Reset();
+Assert(chargePolicy.Accepted == null, "yield clears driver response");
+ChargeStep(6000, "PD");
+chargePolicy.Reset();
+ChargeStep(7000, "PD");
+Assert(chargeWrites.Count == 5, "reclaim and resume with unchanged target");
+ChargeStep(8000, "PD", 81);
+Assert(chargeWrites.Last() == 81 && chargePolicy.Accepted == 81, "never round a custom limit up to 100");
+ChargeStep(9000, "AC", null);
+Assert(chargePolicy.Accepted == null && chargeWrites.Count == 6, "no writes with automatic control disabled");
+chargeWrites.Clear();
+driverResult = -5;
+foreach (int ms in new[] { 0, 1000, 9999, 10000, 20000, 39999, 40000, 60000, 1000000 }) ChargeStep(ms);
+Assert(chargeWrites.Count == 3 && chargePolicy.Status == "rejected" && chargePolicy.Accepted == null, "bounded driver failure retries");
+chargePolicy.Reset();
+driverResult = 1;
+chargeWrites.Clear();
+for (int ms = 0; ms <= 180000; ms += 10000) ChargeStep(ms, sample: Idle(ms));
+Assert(chargeWrites.SequenceEqual(new[] {92, 92}) && chargePolicy.Status == "idle", "retry sustained idle once at the exact limit");
+ChargeStep(190000, sample: Meter(18000, true, false, true) with { SampleMs = 190000 });
+Assert(chargePolicy.Status == "accepted", "actual charge clears idle warning");
+foreach (var mode in new[] { "near", "stale", "supplement", "invalid", "gap", "charging", "future", "missing" })
+{
+    chargePolicy.Reset();
+    chargeWrites.Clear();
+    for (int ms = 0; ms <= 180000; ms += 10000)
+    {
+        BatteryMeter reading = mode switch
+        {
+            "near" => Idle(ms, 90), "stale" => Idle(0), "future" => Idle(ms + 1),
+            "gap" => ms % 30000 == 0 ? Idle(ms) : null,
+            "supplement" => Meter(-4000, false, true, true) with { SampleMs = ms },
+            "invalid" => Idle(ms) with { Reason = "invalid_rate" },
+            "charging" => Meter(4500, true, false, true) with { SampleMs = ms },
+            _ => null
+        };
+        ChargeStep(ms, sample: reading);
+    }
+    Assert(chargeWrites.Count == 1 && chargePolicy.Status == "accepted", "no idle recovery on " + mode);
+}
+
+chargePolicy.Reset();
+chargeWrites.Clear();
+ChargeStep(0);
+for (int ms = 1000; ms < 61000; ms += 10000) ChargeStep(ms, sample: Idle(ms));
+Assert(chargeWrites.Count == 1, "no early retry before a full minute of idle battery samples");
+ChargeStep(61000, sample: Idle(61000));
+Assert(chargePolicy.Status == "idle" && chargeWrites.Count == 2, "full minute of idle readings allows a single retry");
+ChargeStep(62000, limit: 80, sample: Idle(62000));
+Assert(chargePolicy.Accepted == 80 && chargePolicy.Status == "accepted" && chargeWrites.Last() == 80, "lowering the cap resets idle recovery");
+ChargeStep(63000, limit: 100, sample: Idle(63000));
+Assert(chargePolicy.Accepted == 100 && chargeWrites.Last() == 100, "request full charge when explicitly selected");
+driverResult = 0;
+ChargeStep(64000);
+Assert(chargePolicy.Accepted == null && chargePolicy.Status == "retry", "a failed change invalidates the previous acknowledgement");
+driverResult = 1;
+ChargeStep(74000);
+Assert(chargePolicy.Accepted == 92 && chargePolicy.Status == "accepted", "recover after a transient driver error");
+
 var meterClock = new MeterClock();
 var baseTime = freshnessNow.UtcDateTime;
 Assert(meterClock.Step(0, baseTime, "BAT", false) == (true, true), "initial sample");
@@ -294,6 +376,16 @@ try
     bool invalidModes = false;
     try { (commands.Current with { AdaptiveFrames = true }).Validate(); } catch (InvalidDataException) { invalidModes = true; }
     Assert(invalidModes, "observation and feedback are mutually exclusive");
+    int chargeRequests = 0;
+    PilotReply SubmitLimit(object request) => commands.Handle(System.Text.Json.JsonSerializer.SerializeToElement(request), null, _ =>
+    {
+        if (commands.Last.Fields.Contains("ChargeLimit")) chargeRequests++;
+    });
+    var limitPatch = Request(Guid.NewGuid(), commands.ConfigRevision, new { ChargeLimit = 92 });
+    Assert(SubmitLimit(limitPatch).Ok && SubmitLimit(limitPatch).Ok && chargeRequests == 1, "replay does not reset a limit twice");
+    Assert(SubmitLimit(new { TargetFps = 75 }).Ok && chargeRequests == 1, "unrelated updates do not reapply a limit");
+    Assert(SubmitLimit(Request(Guid.NewGuid(), commands.ConfigRevision, new { ChargeLimit = 92 })).Ok && chargeRequests == 2,
+        "a deliberate same-limit submission rearms the controller");
     var oldState = new DaemonStateSnapshot { InstanceId = instance, Revision = 15 };
     var newState = new DaemonStateSnapshot { InstanceId = instance, Revision = 16, ConfigRevision = 1 };
     Assert(DaemonEngine.ChangedGroups(oldState, newState).SequenceEqual(new[] { "options" }), "changed groups");

@@ -70,10 +70,16 @@ internal static class PilotClient
         if (Has("RefreshHz")) return new(null, "设置已保存 · 等待显示器确认");
         if (Has("ChargeLimit"))
         {
-            var charge = (state["Diagnostics"] as JsonObject)?["ChargeLimit"]?.ToString();
+            var diagnostics = state["Diagnostics"] as JsonObject;
+            var charge = diagnostics?["ChargeLimit"]?.ToString();
             var target = (state["Options"] as JsonObject)?["ChargeLimit"]?.ToString();
-            if (target == "0") return new(null, "已保存 · 自动设置充电上限");
-            return new(null, charge != null && charge == target ? "驱动已接受充电上限" : "已保存 · 充电请求待确认");
+            var status = diagnostics?["ChargeStatus"]?.ToString();
+            if (status == "unmanaged") return new(null, "已保存 · 自动上限未启用");
+            if (state["PowerSource"]?.ToString() == "BAT") return new(null, "已保存 · 接电后下发上限");
+            if (status == "retry") return new(null, "已保存 · 驱动未接受，稍后重试");
+            if (status == "rejected") return new(null, "已保存 · 驱动未接受，请重新提交");
+            if (target == "0") return new(null, "已保存 · 跟随场景调整上限");
+            return new(null, charge != null && charge == target ? "驱动已接受上限 · 请查看充电状态" : "已保存 · 充电请求待确认");
         }
         if (bool.TryParse((state["Diagnostics"] as JsonObject)?["ThermalHold"]?.ToString(), out bool held) && held) return new(null, "已保存 · 温度保护优先");
         if (Has("Bias") || Has("ManualTier") || Has("BoostMinutes"))

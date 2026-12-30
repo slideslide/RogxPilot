@@ -236,14 +236,14 @@ internal static class PilotState
             "BackgroundCritical": false,
             "Fullscreen": false,
             "ThermalHold": false,
-            "ChargeLimit": 80,
+            "ChargeLimit": 80, "ChargeTarget": 80, "ChargeStatus": "accepted",
             "Blocked": false,
             "Endurance": { "MinutesLeft": 342, "Save": false, "ThermalGuard": false }
           }
         }
         """) as JsonObject ?? new();
         var now = DateTimeOffset.UtcNow;
-        Data["Version"] = "3.1.1";
+        Data["Version"] = "3.1.3";
         Data["Protocol"] = 2;
         Data["InstanceId"] = Guid.NewGuid().ToString("D");
         Data["ConfigRevision"] = 0L;
@@ -512,7 +512,12 @@ internal static class PilotState
             var options = (Data["Options"]?.Deserialize<PilotOptions>() ?? new()).Merge(change, PreviewBase);
             Data["Options"] = JsonSerializer.SerializeToNode(options);
             if (change.TryGetProperty("ChargeLimit", out _))
-                diagnostics["ChargeLimit"] = options.ChargeLimit == 0 ? 80 : options.ChargeLimit;
+            {
+                int limit = options.ChargeLimit == 0 ? 80 : options.ChargeLimit;
+                diagnostics["ChargeTarget"] = limit;
+                diagnostics["ChargeLimit"] = Readings.External ? limit : null;
+                diagnostics["ChargeStatus"] = Readings.External ? "accepted" : "pending";
+            }
             if (change.TryGetProperty("LocationMode", out _) || change.TryGetProperty("HomeWifiSsid", out _))
             {
                 string ssid = Get("WifiSsid", "");

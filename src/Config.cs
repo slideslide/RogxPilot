@@ -19,7 +19,7 @@ public sealed class DaemonConfig
     public int WakeGraceSeconds { get; set; } = 30;
     public int AcIdleCloseSeconds { get; set; } = 45;
     public int AcActiveMinRunningThreads { get; set; } = 5;
-    public int? AwayAcBatteryLimit { get; set; } = 100; // null = keep existing (80%); 100 = raise to 100% away+AC, 80% at home
+    public int? AwayAcBatteryLimit { get; set; } = 100; // null disables automatic limits. Explicit Pilot overrides still apply.
     public bool DryRunSleep { get; set; } = false;
     public bool EnableCo { get; set; } = false;
     public bool AdaptiveBattery { get; set; } = true;

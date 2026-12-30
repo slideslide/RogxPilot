@@ -32,7 +32,7 @@ python -B energy-test/test_analysis.py
 
 check 在给定路径创建独立示例，复用时读取该文件。placement-test 自检覆盖停用路径。probe-test 仅在自身进程验证 EcoQoS 和恢复，32 个逻辑处理器时再验证软调度。界面测试使用合成数据。Python 3.9 及以上版本配合 SciPy 可运行配对分析。已有本地短测报告可通过 `dotnet run --project energy-test -c Release --no-build -- --replay .\report.json` 复核有符号放电读数。
 
-打包使用 `.\scripts\Package-Release.ps1 -Version 3.1.2`。发行包只带运行程序、安装与卸载脚本、文档及示例配置。专项工具从源码构建。
+打包使用 `.\scripts\Package-Release.ps1 -Version 3.1.3`。发行包只带运行程序、安装与卸载脚本、文档及示例配置。专项工具从源码构建。
 
 打包脚本关闭调试符号并检查本地路径。公开图片取自预览模式。提交前核对 ZIP 内的文件清单、示例配置与校验和，排除机器配置、网络名、驱动和采集输出。
 
@@ -54,6 +54,8 @@ CPU 与 GPU 风扇采用华硕设备 0x00110013、0x00110014 的低 16 位，每
 
 - Enabled、Mode、ManualTier、Bias、Scene 和 SceneBias 控制策略。BoostMinutes 取 0、5、15、30、60，0 为取消。低电量和温度保护优先。
 - TargetMinutes 为 0–720，ChargeLimit 为 0 或 60–100，RefreshHz 为 0、60、180，0 表示自动。TargetFps 为 30–180。Feedback 搭配 AppId 纠正分类。PlacementApp 配合 AllowPlacement 和 SoftPlacement 授权。EcoBackground 限符合条件的当前用户后台 HYPHelper。
+- 充电链路按 `Options.ChargeLimit`（用户覆盖）、`Diagnostics.ChargeTarget`（本次策略目标）、`Diagnostics.ChargeLimit`（本次供电与控制周期内的 DEVS 受理值）、`Energy.ChargeWatts`（有效充电功率）核对。DEVS 返回 1 只能确认驱动受理。自动策略按位置选择 HomeBatteryLimit 或 AwayAcBatteryLimit。后者为 null 时停用自动写入，仍可手动设置。
+- 离电仅保存目标。重新接电、AC 与 PD 切换、唤醒、接管和新请求均使此前的确认失效。相同请求号重放沿用回执。驱动失败后分别等待 10、30 秒再尝试，连续三次失败后暂停。电池电量距目标至少 3 个百分点且有效在线静止读数连续覆盖 60 秒，按相同目标补发一次。沿用已有电池采样，不计入辅助放电、缺测或过期时间。
 - ObserveFrames 和 AdaptiveFrames 互斥，分别对应只采集与反馈。同时关闭时停用采集。可选依赖 PilotApps/Frames/PresentMon-2.6.1-x64.exe 由 LiveFrames 校验。核对实际显示帧、丢弃、覆盖与采集空窗。
 - Learn 开启后可选 observe、adaptive 或 frozen。TaskSeries 取 1–3。LearningApp 与 PauseLearning 配合使用。Task 单独发送 start、complete 或 cancel。离电开盖并锁定手动档，保持同一任务至少 30 秒。每档至少三份有效样本，低档单位能量下降超过 8% 且时长增加至多 5% 才满足内部选档条件。对外节能结论还需独立留出集。ForgetApp、ClearChart、ResetPerCore 均单独提交。
 - LocationMode 可选 auto、home 或 away，支持单步撤销。HomeWifiSsid 与 TrustWifi 成对提交。新增网络写入 ExtraHomeSsids（最多 16 个），移出基础网络时写入 ExcludedHomeSsids。重新添加基础网络可恢复绑定。移出需二次确认。

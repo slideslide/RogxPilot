@@ -29,11 +29,11 @@
 下载同版 ZIP 与 SHA256SUMS.txt，先在下载目录校验。解压后在新的目录运行客户端预览，退出预览可用托盘菜单。
 
 ```powershell
-$zip = 'RogxPilot-v3.1.2-win-x64.zip'
+$zip = 'RogxPilot-v3.1.3-win-x64.zip'
 $expected = ((Get-Content .\SHA256SUMS.txt -Raw) -split '\s+')[0]
 if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $expected) { throw '校验失败' }
-Expand-Archive -LiteralPath $zip -DestinationPath .\Pilot-3.1.2
-Set-Location .\Pilot-3.1.2
+Expand-Archive -LiteralPath $zip -DestinationPath .\Pilot-3.1.3
+Set-Location .\Pilot-3.1.3
 .\Pilot\Pilot.exe --preview networks
 ```
 
@@ -50,13 +50,14 @@ Set-Location .\Pilot-3.1.2
 
 脚本默认保留已有配置，仅用显式参数更新对应项。若正从旧版本升级，先按下方步骤停用相应进程并备份，核对程序目录和任务路径。回退到 3.0.1 时，旧程序使用旧版位置逻辑。回退到 3.1.0 时，基础名单的移出记录会失去作用，需核对家庭模式后再合盖。
 
-### 从 3.1.1 升级
+### 从 3.1.1 或 3.1.2 升级
 
-本次只需更新客户端。3.1.2 压缩包包含 Pilot 3.1.2、守护服务 3.1.1 和用户探针 3.1.1。
+修复充电上限需要同时更新守护服务和客户端。3.1.3 压缩包内的用户探针仍为 3.1.1。
 
-1. 在任务计划程序中检查 `RogxPower-Pilot` 的实际程序路径。备份该目录和任务定义。默认目录为 `C:\ProgramData\RogxPowerDaemon\PilotApps\pilot`。
-2. 右键托盘，选择「退出界面 · 服务继续运行」。用管理员权限将新版 `Pilot` 目录内的 `Pilot.exe`、`Pilot.dll`、`Pilot.deps.json`、`Pilot.runtimeconfig.json` 一起复制到原目录。
-3. 在任务计划程序中运行 `RogxPower-Pilot`。右键托盘确认出现「主题」。要回退时退出界面，恢复备份的整套文件，再启动任务。
+1. 保持接电、开盖，按下方恢复说明备份。查看 Windows 服务 `RogxPowerDaemon` 和任务 `RogxPower-Pilot` 的实际运行路径。右键托盘选择「退出界面 · 服务继续运行」。
+2. 在管理员 PowerShell 中执行 `Stop-Service RogxPowerDaemon`。确认服务已停止后，将新版 `daemon` 内的程序及其运行依赖一起更新到原服务目录，保留已有配置、数据与硬件库。执行 `Start-Service RogxPowerDaemon`，检查服务状态。
+3. 将新版 `Pilot` 中的 `Pilot.exe`、`Pilot.dll`、`Pilot.deps.json`、`Pilot.runtimeconfig.json` 一起复制到原客户端目录，在任务计划程序中启动 `RogxPower-Pilot`。在控制中心的诊断页核对服务和客户端版本。
+4. 接电时在「概览」核对目标上限与实际充电功率。若低于目标却长时间未充电，点一下滑杆上的目标重新下发，再核对电池保养模式与供电。参见[充电操作](Pilot/INTEGRATION.md#调整充电上限)。
 
 ### 完整升级与恢复
 

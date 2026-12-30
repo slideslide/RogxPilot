@@ -4,7 +4,7 @@ namespace RogxPowerDaemon;
 
 public sealed class DaemonStateSnapshot
 {
-    public string Version { get; set; } = "3.1.1";
+    public string Version { get; set; } = "3.1.3";
     public int Protocol { get; set; } = PilotCommands.Protocol;
     public Guid InstanceId { get; set; }
     public long Revision { get; set; }
@@ -154,7 +154,8 @@ public sealed class DaemonEngine : IDisposable
     private int _lastAppliedCo = int.MinValue;
     private string _lastCoStatus = "";
     private string _lastAction = "Starting";
-    private int? _lastBatteryLimitSet = null;
+    private readonly ChargeLimitPolicy _charge = new();
+    private int _sourceChanged;
     private string _lastTelemetry = "";
     private BatteryMeter _energy;
 
@@ -273,6 +274,8 @@ public sealed class DaemonEngine : IDisposable
                     _forceReapply = true;
                 }
             }
+            // PilotCommands only invokes this callback for a new, successfully saved patch.
+            if (_control.Commands.Last.Fields.Contains("ChargeLimit")) _charge.Reset();
             Signal("pilot");
         }, _cts.Token);
     }
@@ -307,6 +310,7 @@ public sealed class DaemonEngine : IDisposable
 
     public void OnPowerSourceChanged(int source)
     {
+        Interlocked.Exchange(ref _sourceChanged, 1);
         Logger.Info($"Event: AC/DC source={source}");
         _dryRunLogged = false;
         Signal("source");
@@ -331,6 +335,7 @@ public sealed class DaemonEngine : IDisposable
 
     private void Reclaim(string action)
     {
+        _charge.Reset();
         _reclaimPending = !_ac.ReclaimFromUser(_cfg, stop: _cts.Token);
         _ownershipChecked = true;
         _acYielded = _reclaimPending;
@@ -362,6 +367,7 @@ public sealed class DaemonEngine : IDisposable
         {
             long started = Environment.TickCount64;
             bool resumed = Interlocked.Exchange(ref _resumePending, 0) != 0;
+            if (Interlocked.Exchange(ref _sourceChanged, 0) != 0 || resumed) _charge.Reset();
             if (resumed)
             {
                 _awaySinceMs = _acIdleSinceMs = null;
@@ -387,7 +393,7 @@ public sealed class DaemonEngine : IDisposable
                     {
                         _reclaimPending = false;
                         _acYielded = true;
-                        _lastBatteryLimitSet = null;
+                        _charge.Reset();
                         _ownershipChecked = true;
                         _ac.StartForUser(_cfg, _cts.Token);
                         _lastAction = $"YieldToAC(activeThreads={ui.ActiveThreads}/{ui.TotalThreads})";
@@ -656,19 +662,11 @@ public sealed class DaemonEngine : IDisposable
             }
             if (_efficiency.Measuring) _efficiency.CheckTask(_sample, tier, CanMarkTask && TargetAlive(_sample.Activity));
 
-            if (!_acYielded && _cfg.AwayAcBatteryLimit.HasValue)
-            {
-                int targetLimit = (awayConfirmed && online) ? Math.Clamp(_cfg.AwayAcBatteryLimit.Value, 60, 100) : Math.Clamp(_cfg.HomeBatteryLimit, 60, 100);
-                if (_options.ChargeLimit != 0) targetLimit = _options.ChargeLimit;
-                if (_lastBatteryLimitSet != targetLimit)
-                {
-                    if (AtkAcpi.Devs(AtkAcpi.IdBatteryLimit, (uint)targetLimit) == 1)
-                    {
-                        _lastBatteryLimitSet = targetLimit;
-                        Logger.Info($"BatteryLimit set to {targetLimit}%");
-                    }
-                }
-            }
+            if (_acYielded || Volatile.Read(ref _sourceChanged) != 0 || Volatile.Read(ref _resumePending) != 0)
+                _charge.Reset();
+            else
+                _charge.Update(ChargeLimitPolicy.Resolve(_cfg, _options.ChargeLimit, awayConfirmed),
+                    powerSource, Environment.TickCount64, _energy, WriteChargeLimit);
 
             long resumeTime = Interlocked.Read(ref _lastResumeMs);
             bool wakeGracePassed = resumeTime < 0 || tick - resumeTime >= 1000L * _cfg.WakeGraceSeconds;
@@ -698,6 +696,14 @@ public sealed class DaemonEngine : IDisposable
         }
     }
 
+    private static int WriteChargeLimit(int limit)
+    {
+        int response = AtkAcpi.Devs(AtkAcpi.IdBatteryLimit, (uint)limit);
+        if (response == 1) Logger.Info($"BatteryLimit request {limit}% accepted by driver");
+        else Logger.Warn($"BatteryLimit request {limit}% failed (DEVS={response})");
+        return response;
+    }
+
     internal static bool InputsConfirmed(bool lidKnown, bool? online, int? charger, int battery) =>
         lidKnown && (online switch
         {
@@ -708,6 +714,7 @@ public sealed class DaemonEngine : IDisposable
 
     private void HoldForPower()
     {
+        _charge.Reset();
         _waitingForPower = true;
         _awaySinceMs = null;
         _pollMs = 1500;
@@ -857,7 +864,8 @@ public sealed class DaemonEngine : IDisposable
             MinutesLeft = _forecast?.MinutesLeft,
             Options = _options.ForSnapshot(),
             Diagnostics = new {
-                _foreground.BackgroundCritical, _foreground.Fullscreen, ChargeLimit = _lastBatteryLimitSet, Blocked = _blocked,
+                _foreground.BackgroundCritical, _foreground.Fullscreen, Blocked = _blocked,
+                ChargeLimit = _charge.Accepted, ChargeTarget = _charge.Target, ChargeStatus = _charge.Status,
                 ControlReady = _control.Ready, Runtime = Environment.Version.ToString(),
                 ServiceBuild = typeof(DaemonEngine).Assembly.ManifestModule.ModuleVersionId,
                 _foreground.ProbeVersion, _foreground.ProbeBuild, _foreground.ProbeRuntime,

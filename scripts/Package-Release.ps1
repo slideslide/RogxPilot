@@ -4,7 +4,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Version = '3.1.2',
+    [string]$Version = '3.1.3',
     [string]$OutputDir = '',
     [string]$DotnetPath = 'C:\Program Files\dotnet\dotnet.exe'
 )

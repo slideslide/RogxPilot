@@ -49,6 +49,41 @@ internal static class Readings
         Value("Energy.Watts") is double n && n is >= 0 and <= 250 ? (float)n : null;
     internal static double? ChargingWatts => ValidDirection && External && Value("Energy.Watts") is null or 0 &&
         Value("Energy.ChargeWatts") is double n && n is > 0 and <= 250 ? n : null;
+    internal static int ChargeTarget
+    {
+        get
+        {
+            int manual = PilotState.GetInt("Options.ChargeLimit");
+            if (manual is >= 60 and <= 100) return manual;
+            return PilotState.GetInt("Diagnostics.ChargeTarget", PilotState.GetInt("Diagnostics.ChargeLimit"));
+        }
+    }
+
+    internal static bool LimitAccepted => External && ChargeTarget > 0 &&
+        PilotState.GetInt("Diagnostics.ChargeLimit") == ChargeTarget;
+    internal static string ChargeStatus
+    {
+        get
+        {
+            if (!Connected) return "等待连接";
+            if (PilotState.Get("OwnerMode") == "AcActive") return "奥创管理";
+            string status = PilotState.Get("Diagnostics.ChargeStatus");
+            if (status == "unmanaged") return "自动上限未启用";
+            if (BatteryMode) return "接电后下发";
+            if (!External) return "等待供电确认";
+            return status switch
+            {
+                "rejected" => "驱动未接受",
+                "retry" => "等待重试",
+                "idle" when IdleOnPower => "尚未充电",
+                _ when LimitAccepted => "驱动已接受",
+                _ => "等待下发"
+            };
+        }
+    }
+    private static bool IdleOnPower => ValidDirection && Value("Energy.RawRateMw") == 0 &&
+        Value("Energy.Watts") is null or 0 && Value("Energy.ChargeWatts") is null or 0;
+
     internal static string ExternalFlow
     {
         get
@@ -60,7 +95,9 @@ internal static class Readings
                 return "电池方向待确认";
             if (charge > 0) return $"正在充电 {charge:0.0} W";
             if (draw > 0) return $"电池辅助供电 {draw:0.0} W";
-            return Value("Energy.RawRateMw") == 0 ? "未充放电" : "等待电池更新";
+            if (!IdleOnPower) return "等待电池更新";
+            return PilotState.Get("Diagnostics.ChargeStatus") == "idle"
+                ? "未充电    ·    请检查电池保养设置" : "未充放电";
         }
     }
     internal static string Percent => Battery is float charge ? $"{charge:0}%" : "电量待测";

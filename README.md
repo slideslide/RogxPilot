@@ -1,8 +1,8 @@
 ![ROGX Pilot · 幻 X 的本地电源调度器，适用于 ROG Flow Z13 GZ302EA](Pilot/design/hero.png)
 
 <p align="center">
-  <strong><a href="https://github.com/slideslide/RogxPilot/releases/download/v3.1.2/RogxPilot-v3.1.2-win-x64.zip">下载 v3.1.2 · Windows x64</a></strong> &nbsp; · &nbsp;
-  <a href="https://github.com/slideslide/RogxPilot/releases/download/v3.1.2/SHA256SUMS.txt">SHA-256</a> &nbsp; · &nbsp;
+  <strong><a href="https://github.com/slideslide/RogxPilot/releases/download/v3.1.3/RogxPilot-v3.1.3-win-x64.zip">下载 v3.1.3 · Windows x64</a></strong> &nbsp; · &nbsp;
+  <a href="https://github.com/slideslide/RogxPilot/releases/download/v3.1.3/SHA256SUMS.txt">SHA-256</a> &nbsp; · &nbsp;
   <a href="GUIDE.md#安装升级与恢复">安装与升级</a> &nbsp; · &nbsp;
   <a href="Pilot/INTEGRATION.md">客户端手册</a> &nbsp; · &nbsp;
   <a href="https://github.com/slideslide/RogxPilot/issues">反馈问题</a>
@@ -16,7 +16,7 @@
 
 ![极光主题下的控制中心，当前电量 78%，充电上限 92%](Pilot/design/aurora.png)
 
-**极光**把电量画在地平线上。亮星是当前电量，星上方的闪电表示正在充电。接电时，白色三角标出已确认的充电上限。打开**控制中心 → 概览**，拖动右侧滑杆，松手后提交。点「恢复自动」跟随当前场景。
+**极光**把电量画在地平线上。亮星是当前电量，星上方的闪电表示正在充电。接电时，白色三角标出驱动已接受的目标。打开**控制中心 → 概览**，拖动右侧滑杆，松手后提交。再次点选相同的上限可重新下发。看「正在充电」旁的瓦数确认电池是否在充电。点「恢复自动」跟随当前场景。
 
 ## 先试用，再安装
 

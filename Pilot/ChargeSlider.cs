@@ -11,12 +11,13 @@ internal sealed class ChargeSlider : Control
             PilotState.Get("PowerSource"), PilotState.GetInt("Options.ChargeLimit", -1));
     }
     private Source _source;
-    private int _accepted;
+    private int _target;
+    private string _status = "";
     private int? _preview;
     private bool _pointer, _hover;
     private OrbitTheme _theme;
     private bool CanEdit => Readings.External && PilotClient.Writable && !PilotState.Sending;
-    private int Target => _preview ?? (_source.Setting is >= 60 and <= 100 ? _source.Setting : _accepted);
+    private int Target => _preview ?? _target;
     private int U(int dip) => UiScale.Units(this, dip);
     private int Start => U(14);
     private int Span => Math.Max(1, Width - 2 * Start);
@@ -53,12 +54,15 @@ internal sealed class ChargeSlider : Control
     {
         var next = Source.Read();
         if (!CanEdit || next != _source) CancelEdit();
-        int accepted = PilotState.GetInt("Diagnostics.ChargeLimit");
+        int target = Readings.ChargeTarget;
+        string status = Readings.LimitAccepted && PilotState.Get("Diagnostics.ChargeStatus") != "idle"
+            ? "" : Readings.ChargeStatus;
         var theme = DesktopStyle.Current.Theme;
         bool writable = CanEdit;
-        if (_source == next && _accepted == accepted && Enabled == writable && _theme == theme) return;
+        if (_source == next && _target == target && _status == status && Enabled == writable && _theme == theme) return;
         _source = next;
-        _accepted = accepted;
+        _target = target;
+        _status = status;
         _theme = theme;
         Enabled = writable;
         _automatic.Enabled = next.Setting != 0;
@@ -71,7 +75,8 @@ internal sealed class ChargeSlider : Control
     private string Caption => Target is >= 50 and <= 100 ? $"{Target}%" : "待确认";
     private void UpdateReadout()
     {
-        AccessibleDescription = $"{Caption}，60% 至 100%，方向键每次调节 1%，Home 和 End 跳到两端，Esc 取消";
+        string state = _preview != null ? "调整中" : Readings.ChargeStatus;
+        AccessibleDescription = $"{Caption}，{state}，60% 至 100%，方向键每次调节 1%，Home 和 End 跳到两端，Esc 取消";
         Invalidate();
     }
 
@@ -96,7 +101,7 @@ internal sealed class ChargeSlider : Control
         var original = _source;
         CancelEdit();
         PilotState.RefreshSync();
-        if (!CanEdit || original != Source.Read() || !Visible || original.Setting == value) return;
+        if (!CanEdit || original != Source.Read() || !Visible) return;
         Style.Send(new { ChargeLimit = value });
     }
 
@@ -168,8 +173,8 @@ internal sealed class ChargeSlider : Control
         TextRenderer.DrawText(g, label, Font, header, Style.Dim, flags);
         header.X = TextRenderer.MeasureText(label, Font).Width + U(5);
         header.Width = Math.Max(0, _automatic.Left - header.X);
-        bool pending = _preview == null && _source.Setting > 0 && _accepted != _source.Setting;
-        string value = pending ? Caption + " · 待确认" : Caption;
+        bool pending = _preview == null && _status.Length > 0;
+        string value = pending ? Caption + " · " + _status : Caption;
         if (TextRenderer.MeasureText(value, Font).Width > header.Width) value = Caption;
         TextRenderer.DrawText(g, value, Font, header, pending ? Style.Amber : accent, flags);
 
